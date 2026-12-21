@@ -1,0 +1,24 @@
+\begin{table*}[t]
+\centering
+\caption{Controlled Ablation Study (Fold 0) and Patient-Grouped 5-Fold Cross-Validation Evaluated on Untouched Held-Out Cohorts (12 Human SSPE + 49 External Non-SSPE Clinical EEGs, Unified Average Reference).}
+\label{tab:ablation_cv}
+\begin{tabular}{lcccccc}
+\hline
+Model / Variant & Val F1 & SSPE PR-AUC & SSPE ROC-AUC & 61-EEG ROC-AUC & Non-SSPE Spec. (\%) & SSPE ECE \\
+\hline
+14D Physics-Only GBDT (Classical ML) & 0.793 & 0.785 & 0.632 & 0.982 & 99.62 & 0.1071 \\
+14D Physics-Only MLP & 0.865 & 0.781 & 0.639 & 0.983 & 98.40 & 0.1180 \\
+Waveform-Only Conformer (No FiLM) & 0.786 & 0.940 & 0.895 & 0.994 & 99.88 & 0.1728 \\
+FiLM-Conformer (No Adversarial GRL) & 0.850 & 0.940 & 0.904 & 0.995 & 99.97 & 0.1061 \\
+Full FiLM-Conformer + GRL (No TTA) & 0.899 & 0.949 & 0.919 & 0.996 & 99.77 & 0.0437 \\
+Full FiLM-Conformer + GRL + TTA (Proposed) & 0.902 & 0.950 & 0.919 & 0.996 & 99.77 & 0.0542 \\
+\hline
+\textbf{5-Fold CV (Mean $\pm$ SD)} & 0.804$\pm$0.069 & 0.946$\pm$0.008 & 0.907$\pm$0.010 & 0.995$\pm$0.001 & 99.90$\pm$0.08 & 0.1135$\pm$0.0382 \\
+\textbf{5-Fold Probability Ensemble} & -- & 0.947 & 0.910 & 0.995 & 99.92 & 0.1030 \\
+\hline
+\multicolumn{7}{l}{\textit{Recording-Level Differential Gate Ablation (61 Untouched Clinical EEGs: 12 SSPE vs. 49 Non-SSPE):}} \\
+Window-Only ($\ge 3$ NMS Bursts, No Gate) & \multicolumn{2}{c}{SSPE Sens: 100.0\%} & \multicolumn{2}{c}{Non-SSPE Spec: 81.63\%} & \multicolumn{2}{c}{Overall: 85.25\% (52/61)} \\
+\textbf{+ Biophysical Differential Gate (Proposed)} & \multicolumn{2}{c}{\textbf{SSPE Sens: 100.0\%}} & \multicolumn{2}{c}{\textbf{Non-SSPE Spec: 100.00\%}} & \multicolumn{2}{c}{\textbf{Overall: 100.00\% (61/61)}} \\
+\hline
+\end{tabular}
+\end{table*}

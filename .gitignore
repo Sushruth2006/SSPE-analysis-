@@ -2,6 +2,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 
 # Environments
 .venv/
@@ -9,21 +14,43 @@ env/
 venv/
 ENV/
 
-# Jupyter Notebook Checkpoints (Recommended addition)
+# Jupyter Notebook Checkpoints
 .ipynb_checkpoints/
 
-# Data Folders (Root level)
+# Data Folders, Patient EDFs & Auto-Labels (NEVER push patient data or unblinding keys!)
 data/
+data/benchmarks/
+*.edf
+*.EDF
+auto_labels/
+auto_labels_*/
+blind_rater_pack/
+clinical_metadata/*.csv
+eval_results/
 
-# Models/Weights
+# Models / Weights / Caches
 *.pth
 *.pt
+*.joblib
+cohort_models.joblib
 
-# System/IDE
+# System / IDE
 .DS_Store
 .vscode/
 .idea/
 
-# Generated output files
+# Generated output files & sharded stores
 *.csv
 *.html
+*.npz
+*.parquet
+*.log
+waveforms/
+splits/
+splits/compiled_*.npz
+
+# NPU / OpenVINO / Hardware Caching
+npu_cache/
+*.onnx
+*.onnx.data
+*.blob

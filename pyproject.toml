@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sspe-transformer"
+version = "2.0.0"
+description = "Multimodal FiLM-Gated Conformer & Computational Neurology Suite for Subacute Sclerosing Panencephalitis (SSPE)"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "torch>=2.6.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "pandas>=2.2.0",
+    "mne>=1.9.0",
+    "scikit-learn>=1.6.0",
+    "numba>=0.61.0",
+    "hmmlearn>=0.3.3",
+    "pacmap>=0.8.0",
+    "joblib>=1.4.0",
+    "pyarrow>=18.0.0",
+    "tqdm>=4.66.0",
+    "matplotlib>=3.9.0",
+]
+
+[project.optional-dependencies]
+npu = [
+    "openvino>=2025.0.0",
+    "onnx>=1.17.0",
+    "onnxscript>=0.2.0",
+]
+viz = [
+    "streamlit>=1.45.0",
+    "plotly>=6.0.0",
+    "networkx>=3.4.0",
+    "statsmodels>=0.14.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+all = [
+    "sspe-transformer[npu,viz,dev]",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sspe_core*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"
+exclude = ["legacy", "data", ".venv", "npu_cache"]
