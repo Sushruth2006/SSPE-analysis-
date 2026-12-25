@@ -47,20 +47,20 @@ def main() -> int:
     parser.add_argument("--out-json", type=str, default="eval_results/icu_mimics_report.json")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--amp-threshold-uv", type=float, default=120.0, help="Block-max sieve threshold (matches compneuro.py/benchmark_neuro.py 120 uV).")
     parser.add_argument("--max-duration-sec", type=float, default=0.0, help="0 = full recording")
     args = parser.parse_args()
 
     logger = configure_logging("INFO", name="icu_bench")
     t0 = time.time()
 
-    from dataclasses import replace as dc_replace
     model, meta = load_checkpoint(args.weights, device="cpu", for_inference=True)
-    sig_cfg = dc_replace(_build_signal_config_from_meta(meta), montage_mode="average")
+    sig_cfg = _build_signal_config_from_meta(meta)
     cal_meta = dict(meta.get("calibration") or {})
     threshold = float(cal_meta.get("optimal_threshold", 0.50))
     temperature = float(cal_meta.get("temperature", 1.0))
     class_bias = cal_meta.get("class_bias")
-    amp_thr = float(getattr(sig_cfg, "amp_threshold_uv", 75.0))
+    amp_thr = float(args.amp_threshold_uv)
     cond_dim = int(model.config.cond_dim)
 
     inf_cfg, enable_ov, pt_dev = _resolve_device_routing(
@@ -118,20 +118,30 @@ def main() -> int:
             logger.warning("[%d/%d] Missing %s — skipping", idx, len(records_to_run), edf_path)
             continue
         data_uv, edf_meta = load_and_preprocess_edf(edf_path, cfg=sig_cfg)
+        emg_rms = edf_meta.get("emg_hf_rms_uv")
         if args.max_duration_sec > 0:
             max_samps = int(round(args.max_duration_sec * sig_cfg.fs))
             data_uv = data_uv[:, :max_samps]
+            if emg_rms is not None:
+                emg_rms = emg_rms[:max_samps]
+        dur_s = float(data_uv.shape[1]) / float(sig_cfg.fs)
         ev_df = parse_bids_events(tsv_path) if tsv_path and os.path.exists(tsv_path) else _empty_events_df()
+        if not ev_df.empty and args.max_duration_sec > 0:
+            ev_df = ev_df[ev_df["onset"] < dur_s].copy()
+            ev_df["end"] = np.minimum(ev_df["end"], dur_s)
+            ev_df["duration"] = np.maximum(ev_df["end"] - ev_df["onset"], 0.0)
+            ev_df["center"] = ev_df["onset"] + 0.5 * ev_df["duration"]
         if ev_df.empty:
-            dur_s = float(data_uv.shape[1]) / float(sig_cfg.fs)
             ev_df = pd.DataFrame(
                 [{"onset": 0.0, "duration": dur_s, "trial_type": "BACKGROUND", "center": dur_s / 2.0, "end": dur_s, "raw_trial_type": "BACKGROUND", "label": 2}]
             )
 
+        has_seizures = bool(int(rec.get("n_seizure_intervals", 0)) > 0 or (ev_df["label"] == 3).any())
+        expected_cat = "MIMIC" if has_seizures else "CONTROL"
         res = _evaluate_non_sspe_recording(
             rec_id=rid,
             group_name=sg,
-            expected_category="NON_SSPE_ICU",
+            expected_category=expected_cat,
             data_uv=data_uv,
             events_df=ev_df,
             sig_cfg=sig_cfg,
@@ -140,17 +150,21 @@ def main() -> int:
             amp_threshold_uv=amp_thr,
             tta=True,
             cond_dim=cond_dim,
-            emg_hf_rms_uv=edf_meta.get("emg_hf_rms_uv"),
+            emg_hf_rms_uv=emg_rms,
         )
+        # Strip raw per-window arrays before JSON persistence (prevents >1 MB bloat)
+        res.pop("y_true", None)
+        res.pop("win_probs", None)
         res["clinical_note"] = rec.get("clinical_note", "")
         results.append(res)
-        verdict = str(res.get("differential_verdict", ""))
+        verdict = str(res.get("verdict", ""))
         rej = bool(res.get("non_sspe_rejected", False))
         logger.info(
-            "  [%02d/%02d] %-12s | %-28s | WinSpec=%6.2f%% | FalseNMS=%2d | SSPE_Score=%.3f | Mimic=%.3f | %s (%s)",
+            "  [%02d/%02d] %-12s | %-28s | WinSpec=%6.2f%% | FalseNMS=%2d (%.2f/hr) | SSPE_Score=%.3f | Mimic=%.3f | %s (%s)",
             idx, len(records_to_run), rid, sg,
             float(res.get("window_specificity", 0.0)) * 100.0,
             int(res.get("n_false_nms_events", 0)),
+            float(res.get("fpr_per_hr", 0.0)),
             float(res.get("sspe_score", 0.0)),
             float(res.get("mimic_score", 0.0)),
             verdict,
@@ -161,8 +175,9 @@ def main() -> int:
 
     n_tot = len(results)
     n_rej = sum(1 for r in results if bool(r.get("non_sspe_rejected", False)))
+    n_confirmed_sspe = sum(1 for r in results if str(r.get("verdict")) == "CONFIRMED_SSPE")
     win_specs = [float(r.get("window_specificity", 0.0)) for r in results]
-    fpr_hrs = [float(r.get("false_nms_per_hour", 0.0)) for r in results]
+    fpr_hrs = [float(r.get("fpr_per_hr", 0.0)) for r in results]
     sspe_scores = [float(r.get("sspe_score", 0.0)) for r in results]
     mimic_scores = [float(r.get("mimic_score", 0.0)) for r in results]
 
@@ -172,10 +187,12 @@ def main() -> int:
         subgroup_summary[sg] = {
             "n_recordings": len(sub),
             "n_rejected": sum(1 for r in sub if bool(r.get("non_sspe_rejected", False))),
+            "n_confirmed_sspe": sum(1 for r in sub if str(r.get("verdict")) == "CONFIRMED_SSPE"),
             "recording_specificity": round(
                 sum(1 for r in sub if bool(r.get("non_sspe_rejected", False))) / max(len(sub), 1), 4
             ),
             "mean_window_specificity": round(float(np.mean([float(r["window_specificity"]) for r in sub])), 4),
+            "median_fpr_per_hr": round(float(np.median([float(r.get("fpr_per_hr", 0.0)) for r in sub])), 2),
             "median_sspe_score": round(float(np.median([float(r["sspe_score"]) for r in sub])), 4),
             "median_mimic_score": round(float(np.median([float(r["mimic_score"]) for r in sub])), 4),
         }
@@ -183,15 +200,19 @@ def main() -> int:
     report = {
         "weights": args.weights,
         "montage_mode": sig_cfg.montage_mode,
+        "amp_threshold_uv": amp_thr,
         "threshold": threshold,
         "zero_shot_unseen": True,
         "elapsed_sec": round(time.time() - t0, 1),
         "n_recordings": n_tot,
         "n_rejected": n_rej,
+        "n_confirmed_sspe": n_confirmed_sspe,
+        "confirmed_sspe_specificity": round((n_tot - n_confirmed_sspe) / max(n_tot, 1), 4),
         "recording_specificity": round(n_rej / max(n_tot, 1), 4),
         "mean_window_specificity": round(float(np.mean(win_specs)) if win_specs else 0.0, 4),
         "min_window_specificity": round(float(np.min(win_specs)) if win_specs else 0.0, 4),
         "median_false_nms_per_hour": round(float(np.median(fpr_hrs)) if fpr_hrs else 0.0, 2),
+        "mean_false_nms_per_hour": round(float(np.mean(fpr_hrs)) if fpr_hrs else 0.0, 2),
         "median_sspe_score": round(float(np.median(sspe_scores)) if sspe_scores else 0.0, 4),
         "median_mimic_score": round(float(np.median(mimic_scores)) if mimic_scores else 0.0, 4),
         "subgroup_summary": subgroup_summary,

@@ -7,10 +7,10 @@ Strict zero-leakage protocol:
 2. Controlled Ablation Study on exact Fold-0 split (`splits/compiled_train_v4_avg.npz`):
    - Physics-Only GBDT (14D HistGradientBoostingClassifier)
    - Physics-Only MLP (14D tabular neural net)
-   - Waveform-Only Conformer (FiLM 14D inputs zeroed)
-   - FiLM-Conformer without GRL (`lambda_pat=0.0, max_grl_alpha=0.0`)
-   - Full v3 FiLM-Conformer + GRL (without TTA)
-   - Full v3 FiLM-Conformer + GRL (with Polarity-Inversion TTA)
+   - Waveform-Only CNN+Transformer (FiLM 14D inputs zeroed)
+   - Multi-Scale CNN + FiLM-Gated Transformer without GRL (`lambda_pat=0.0, max_grl_alpha=0.0`)
+   - Full v3 Multi-Scale CNN + FiLM-Gated Transformer + GRL (without TTA)
+   - Full v3 Multi-Scale CNN + FiLM-Gated Transformer + GRL (with Polarity-Inversion TTA)
    - Recording-level Window-Only vs + Biophysical Differential Gate (61 EEGs)
 3. True Patient-Grouped 5-Fold Cross-Validation (`Folds 0..4` across all `352` train/val patients,
    strictly disjoint from the `12` held-out human SSPE + `2` excluded sibling EDFs):
@@ -47,7 +47,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from benchmark_neuro import _preprocess_mimic_array, _sample_labeled_window_starts
+from benchmark_neuro import _sample_labeled_window_starts
 from evalmetric import compute_calibration_and_paz
 from sspe_core.biophysics import (
     extract_window_features_batch,
@@ -62,6 +62,7 @@ from sspe_core.preprocessing import (
     _classify_trial_type,
     load_and_preprocess_edf,
     parse_bids_events,
+    preprocess_mimic_array,
 )
 from sspe_core.utils import configure_logging, deduplicate_edf_paths, extract_visit_metadata, set_seed
 from train import (
@@ -203,7 +204,7 @@ def build_or_load_heldout_eval_cache(
         ev_df["end"] = ev_df["onset"] + ev_df["duration"]
         ev_df["raw_trial_type"] = ev_df["trial_type"].astype(str).str.strip()
         ev_df["label"] = ev_df["raw_trial_type"].str.upper().map(_classify_trial_type).astype(int)
-        filt_uv, emg_rms = _preprocess_mimic_array(raw_uv, cfg=sig_cfg)
+        filt_uv, emg_rms = preprocess_mimic_array(raw_uv, cfg=sig_cfg)
         cwt_s = precompute_recording_cwt_summaries(filt_uv, cfg=sig_cfg)
         ctx_s = precompute_recording_context_features(filt_uv, cfg=sig_cfg, emg_hf_rms_uv=emg_rms)
         starts, y_true, _ = _sample_labeled_window_starts(
@@ -320,21 +321,30 @@ def _predict_torch_model(
     batch_size: int = 128,
     tta: bool = True,
     zero_phys: bool = False,
+    class_bias: list[float] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Batched PyTorch inference returning `(probs, logits)` with optional polarity TTA."""
+    """Batched PyTorch inference returning `(probs, logits)` with optional polarity TTA and class bias."""
     model.eval()
     n = len(waves)
     logits_parts: list[np.ndarray] = []
     inv_t = 1.0 / max(float(temperature), 1e-3)
+    bias_t: torch.Tensor | None = None
+    if class_bias is not None:
+        bias_arr = np.asarray(class_bias, dtype=np.float32).reshape(1, -1)
+        bias_t = torch.from_numpy(bias_arr).to(device=device)
     for s in range(0, n, batch_size):
         xw = torch.from_numpy(waves[s : s + batch_size]).to(device=device, dtype=torch.float32)
         xp_arr = np.zeros_like(phys[s : s + batch_size]) if zero_phys else phys[s : s + batch_size]
         xp = torch.from_numpy(xp_arr).to(device=device, dtype=torch.float32)
         out_orig = model(xw, xp, alpha=0.0)
         l_orig = out_orig[0] if isinstance(out_orig, tuple) else out_orig
+        if bias_t is not None and bias_t.shape[1] == l_orig.shape[1]:
+            l_orig = l_orig + bias_t
         if tta:
             out_inv = model(-xw, xp, alpha=0.0)
             l_inv = out_inv[0] if isinstance(out_inv, tuple) else out_inv
+            if bias_t is not None and bias_t.shape[1] == l_inv.shape[1]:
+                l_inv = l_inv + bias_t
             p_avg = 0.5 * (F.softmax(l_orig * inv_t, dim=-1) + F.softmax(l_inv * inv_t, dim=-1))
             l_eff = torch.log(p_avg.clamp(min=1e-7))
         else:
@@ -726,7 +736,7 @@ def build_or_load_full_352_pool(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run IEEE/JNE Ablation Study & 5-Fold Cross-Validation.")
-    parser.add_argument("--device", type=str, default="xpu")
+    parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--skip-cv", action="store_true")
     parser.add_argument("--skip-ablation", action="store_true")
     args = parser.parse_args()
@@ -854,20 +864,22 @@ def main() -> int:
                     ablations["2_physics_only_mlp"]["sspe_roc_auc"],
                     ablations["2_physics_only_mlp"]["non_sspe_mean_rec_spec"] * 100.0)
 
-        # A3. Waveform-Only Conformer (No FiLM physics conditioning)
-        logger.info("[Ablation 3/6] Training Waveform-Only Conformer (No FiLM) on %s...", device)
+        # A3. Waveform-Only CNN+Transformer (No FiLM physics conditioning)
+        logger.info("[Ablation 3/6] Training Waveform-Only CNN+Transformer (No FiLM) on %s...", device)
         m_nofilm, meta_nofilm = train_conformer_variant(
             tr0, va0, pmap0, sig_cfg, device,
             out_weights="eval_results/ablations/ablation_no_film.pth",
             logger=logger, zero_phys=True, max_grl_alpha=0.20, lambda_pat=0.05,
             human_train_names=human_train_names,
         )
-        t_nf = float((meta_nofilm.get("calibration") or {}).get("temperature", 1.0))
-        va_p_nf, _ = _predict_torch_model(m_nofilm, va0["waves"], va0["phys"], device, t_nf, tta=True, zero_phys=True)
-        ho_s_nf, ho_sl_nf = _predict_torch_model(m_nofilm, heldout["sspe_waves"], heldout["sspe_phys"], device, t_nf, tta=True, zero_phys=True)
-        ho_n_nf, _ = _predict_torch_model(m_nofilm, heldout["non_waves"], heldout["non_phys"], device, t_nf, tta=True, zero_phys=True)
+        cal_nf = meta_nofilm.get("calibration") or {}
+        t_nf = float(cal_nf.get("temperature", 1.0))
+        b_nf = cal_nf.get("class_bias")
+        va_p_nf, _ = _predict_torch_model(m_nofilm, va0["waves"], va0["phys"], device, t_nf, tta=True, zero_phys=True, class_bias=b_nf)
+        ho_s_nf, ho_sl_nf = _predict_torch_model(m_nofilm, heldout["sspe_waves"], heldout["sspe_phys"], device, t_nf, tta=True, zero_phys=True, class_bias=b_nf)
+        ho_n_nf, _ = _predict_torch_model(m_nofilm, heldout["non_waves"], heldout["non_phys"], device, t_nf, tta=True, zero_phys=True, class_bias=b_nf)
         ablations["3_waveform_only_no_film"] = {
-            "label": "Waveform-Only Conformer (No FiLM)",
+            "label": "Waveform-Only CNN+Transformer (No FiLM)",
             "val_sspe_f1": round(float(f1_score((va0["labels"] == 0).astype(int), (va_p_nf[:, 0] >= 0.50).astype(int))), 4),
             "val_4cls_acc": round(float(np.mean(np.argmax(va_p_nf, axis=1) == va0["labels"])), 4),
             **_evaluate_probs_on_heldout(ho_s_nf, ho_sl_nf, ho_n_nf, heldout, threshold=0.50),
@@ -875,20 +887,22 @@ def main() -> int:
         del m_nofilm
         gc.collect()
 
-        # A4. FiLM-Conformer without Adversarial GRL (`lambda_pat = 0`)
-        logger.info("[Ablation 4/6] Training FiLM-Conformer (No GRL) on %s...", device)
+        # A4. Multi-Scale CNN + FiLM-Gated Transformer without Adversarial GRL (`lambda_pat = 0`)
+        logger.info("[Ablation 4/6] Training Multi-Scale CNN + FiLM-Gated Transformer (No GRL) on %s...", device)
         m_nogrl, meta_nogrl = train_conformer_variant(
             tr0, va0, pmap0, sig_cfg, device,
             out_weights="eval_results/ablations/ablation_no_grl.pth",
             logger=logger, zero_phys=False, max_grl_alpha=0.0, lambda_pat=0.0,
             human_train_names=human_train_names,
         )
-        t_ng = float((meta_nogrl.get("calibration") or {}).get("temperature", 1.0))
-        va_p_ng, _ = _predict_torch_model(m_nogrl, va0["waves"], va0["phys"], device, t_ng, tta=True)
-        ho_s_ng, ho_sl_ng = _predict_torch_model(m_nogrl, heldout["sspe_waves"], heldout["sspe_phys"], device, t_ng, tta=True)
-        ho_n_ng, _ = _predict_torch_model(m_nogrl, heldout["non_waves"], heldout["non_phys"], device, t_ng, tta=True)
+        cal_ng = meta_nogrl.get("calibration") or {}
+        t_ng = float(cal_ng.get("temperature", 1.0))
+        b_ng = cal_ng.get("class_bias")
+        va_p_ng, _ = _predict_torch_model(m_nogrl, va0["waves"], va0["phys"], device, t_ng, tta=True, class_bias=b_ng)
+        ho_s_ng, ho_sl_ng = _predict_torch_model(m_nogrl, heldout["sspe_waves"], heldout["sspe_phys"], device, t_ng, tta=True, class_bias=b_ng)
+        ho_n_ng, _ = _predict_torch_model(m_nogrl, heldout["non_waves"], heldout["non_phys"], device, t_ng, tta=True, class_bias=b_ng)
         ablations["4_film_conformer_no_grl"] = {
-            "label": "FiLM-Conformer (No Adversarial GRL)",
+            "label": "CNN + FiLM-Transformer (No Adversarial GRL)",
             "val_sspe_f1": round(float(f1_score((va0["labels"] == 0).astype(int), (va_p_ng[:, 0] >= 0.50).astype(int))), 4),
             "val_4cls_acc": round(float(np.mean(np.argmax(va_p_ng, axis=1) == va0["labels"])), 4),
             **_evaluate_probs_on_heldout(ho_s_ng, ho_sl_ng, ho_n_ng, heldout, threshold=0.50),
@@ -896,17 +910,19 @@ def main() -> int:
         del m_nogrl
         gc.collect()
 
-        # A5 & A6. Full v3 FiLM-Conformer + GRL (without TTA vs with Polarity-Inversion TTA)
+        # A5 & A6. Full v3 Multi-Scale CNN + FiLM-Gated Transformer + GRL (without TTA vs with Polarity-Inversion TTA)
         logger.info("[Ablation 5-6/6] Evaluating Full v3 (sspe_transformer_v3.pth) with & without TTA...")
         m_v3, meta_v3 = load_checkpoint("sspe_transformer_v3.pth", device=device, for_inference=True)
-        t_v3 = float((meta_v3.get("calibration") or {}).get("temperature", 1.0))
+        cal_v3 = meta_v3.get("calibration") or {}
+        t_v3 = float(cal_v3.get("temperature", 1.0))
+        b_v3 = cal_v3.get("class_bias")
         for key_name, lbl, use_tta in (
-            ("5_full_v3_no_tta", "Full FiLM-Conformer + GRL (No TTA)", False),
-            ("6_full_v3_with_tta", "Full FiLM-Conformer + GRL + TTA (Proposed)", True),
+            ("5_full_v3_no_tta", "Full CNN + FiLM-Transformer + GRL (No TTA)", False),
+            ("6_full_v3_with_tta", "Full CNN + FiLM-Transformer + GRL + TTA (Proposed)", True),
         ):
-            va_p, _ = _predict_torch_model(m_v3, va0["waves"], va0["phys"], device, t_v3, tta=use_tta)
-            ho_s, ho_sl = _predict_torch_model(m_v3, heldout["sspe_waves"], heldout["sspe_phys"], device, t_v3, tta=use_tta)
-            ho_n, _ = _predict_torch_model(m_v3, heldout["non_waves"], heldout["non_phys"], device, t_v3, tta=use_tta)
+            va_p, _ = _predict_torch_model(m_v3, va0["waves"], va0["phys"], device, t_v3, tta=use_tta, class_bias=b_v3)
+            ho_s, ho_sl = _predict_torch_model(m_v3, heldout["sspe_waves"], heldout["sspe_phys"], device, t_v3, tta=use_tta, class_bias=b_v3)
+            ho_n, _ = _predict_torch_model(m_v3, heldout["non_waves"], heldout["non_phys"], device, t_v3, tta=use_tta, class_bias=b_v3)
             ablations[key_name] = {
                 "label": lbl,
                 "val_sspe_f1": round(float(f1_score((va0["labels"] == 0).astype(int), (va_p[:, 0] >= 0.50).astype(int))), 4),
@@ -957,8 +973,10 @@ def main() -> int:
             if fold_idx == 0:
                 ckpt_path = "sspe_transformer_v3.pth"
                 m_f, meta_f = load_checkpoint(ckpt_path, device=device, for_inference=True)
-                t_f = float((meta_f.get("calibration") or {}).get("temperature", 1.0))
-                va_p_f, va_l_f = _predict_torch_model(m_f, va0["waves"], va0["phys"], device, t_f, tta=True)
+                cal_f = meta_f.get("calibration") or {}
+                t_f = float(cal_f.get("temperature", 1.0))
+                b_f = cal_f.get("class_bias")
+                va_p_f, va_l_f = _predict_torch_model(m_f, va0["waves"], va0["phys"], device, t_f, tta=True, class_bias=b_f)
                 va_y_f = va0["labels"]
             else:
                 tr_pats, va_pats, test_all = _resolve_splits_from_manifests(
@@ -972,10 +990,12 @@ def main() -> int:
                 assert tr_pats.isdisjoint(va_pats) and tr_pats.isdisjoint(test_all) and va_pats.isdisjoint(test_all)
                 pnames = pool["pat_names"]
                 is_nc = pnames == "__NON_COHORT_TR__"
-                # Deterministically split non-cohort benchmarks 80/20 per fold
+                # Split non-cohort windows in 5 contiguous blocks (never modulo-strided across overlapping windows)
                 nc_idx = np.where(is_nc)[0]
+                nc_chunks = np.array_split(nc_idx, 5)
                 nc_val_mask = np.zeros(len(pnames), dtype=bool)
-                nc_val_mask[nc_idx[(np.arange(len(nc_idx)) % 5) == fold_idx]] = True
+                if fold_idx < len(nc_chunks) and nc_chunks[fold_idx].size > 0:
+                    nc_val_mask[nc_chunks[fold_idx]] = True
                 nc_tr_mask = is_nc & (~nc_val_mask)
 
                 tr_mask = np.isin(pnames, list(tr_pats)) | nc_tr_mask
@@ -1011,16 +1031,18 @@ def main() -> int:
                     fold_idx=fold_idx,
                     human_train_names=human_train_names,
                 )
-                t_f = float((meta_f.get("calibration") or {}).get("temperature", 1.0))
-                va_p_f, va_l_f = _predict_torch_model(m_f, va_f["waves"], va_f["phys"], device, t_f, tta=True)
+                cal_f = meta_f.get("calibration") or {}
+                t_f = float(cal_f.get("temperature", 1.0))
+                b_f = cal_f.get("class_bias")
+                va_p_f, va_l_f = _predict_torch_model(m_f, va_f["waves"], va_f["phys"], device, t_f, tta=True, class_bias=b_f)
                 va_y_f = va_f["labels"]
 
             va_cal = compute_calibration_and_paz(va_y_f, va_l_f, va_p_f, threshold=0.50, n_bins=15)
             va_f1 = float(f1_score((va_y_f == 0).astype(int), (va_p_f[:, 0] >= 0.50).astype(int)))
             va_acc = float(np.mean(np.argmax(va_p_f, axis=1) == va_y_f))
 
-            ho_s_f, ho_sl_f = _predict_torch_model(m_f, heldout["sspe_waves"], heldout["sspe_phys"], device, t_f, tta=True)
-            ho_n_f, _ = _predict_torch_model(m_f, heldout["non_waves"], heldout["non_phys"], device, t_f, tta=True)
+            ho_s_f, ho_sl_f = _predict_torch_model(m_f, heldout["sspe_waves"], heldout["sspe_phys"], device, t_f, tta=True, class_bias=b_f)
+            ho_n_f, _ = _predict_torch_model(m_f, heldout["non_waves"], heldout["non_phys"], device, t_f, tta=True, class_bias=b_f)
             ens_sspe_probs.append(ho_s_f)
             ens_non_probs.append(ho_n_f)
 

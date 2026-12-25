@@ -11,6 +11,7 @@ from sspe_core.biophysics import (
     precompute_recording_cwt_summaries,
 )
 from sspe_core.checkpoint import (
+    build_signal_config_from_meta,
     infer_model_config_from_state_dict,
     load_checkpoint,
     save_checkpoint,
@@ -42,6 +43,7 @@ from sspe_core.preprocessing import (
     fast_block_max_sieve,
     load_and_preprocess_edf,
     parse_bids_events,
+    preprocess_mimic_array,
 )
 from sspe_core.runtime import InferenceEngine, softmax_np
 from sspe_core.staging import (
@@ -59,6 +61,7 @@ from sspe_core.storage import (
     save_cohort_models,
 )
 from sspe_core.utils import (
+    compute_deidentified_subject_hash,
     configure_logging,
     deduplicate_edf_paths,
     extract_patient_id,
@@ -89,10 +92,12 @@ __all__ = [
     "add_temporal_staging_metrics",
     "align_burst_polarities",
     "build_patient_split_manifest",
+    "build_signal_config_from_meta",
     "classify_jabbour_dataframe",
     "classify_jabbour_stage",
     "clean_channel_name",
     "compute_cross_patient_features",
+    "compute_deidentified_subject_hash",
     "compute_delta_wpli_nmf",
     "compute_ibi_cov",
     "compute_periodicity_index",
@@ -113,6 +118,7 @@ __all__ = [
     "load_cohort_models",
     "parse_bids_events",
     "precompute_recording_cwt_summaries",
+    "preprocess_mimic_array",
     "save_checkpoint",
     "save_cohort_models",
     "set_seed",

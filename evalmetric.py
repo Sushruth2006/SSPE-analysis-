@@ -28,7 +28,7 @@ from sspe_core.biophysics import (
     precompute_recording_context_features,
     precompute_recording_cwt_summaries,
 )
-from sspe_core.checkpoint import load_checkpoint
+from sspe_core.checkpoint import build_signal_config_from_meta, load_checkpoint
 from sspe_core.config import CLASS_NAMES_3, CLASS_NAMES_4, InferenceConfig, SignalConfig
 from sspe_core.preprocessing import (
     fast_block_max_sieve,
@@ -66,7 +66,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--manifest",
         type=str,
-        default="splits/patient_split_manifest.json",
+        default="splits/autolabel_manifest_v4.json",
         help="Path to patient split manifest JSON (prevents train leakage).",
     )
     parser.add_argument(
@@ -224,26 +224,7 @@ def _resolve_device_routing(
 
 def _build_signal_config_from_meta(meta: Mapping[str, Any]) -> SignalConfig:
     """Construct a SignalConfig aligned with checkpoint preprocessing metadata."""
-    pre = dict(meta.get("preprocessing_config") or {})
-    defaults = SignalConfig()
-    return SignalConfig(
-        fs=int(pre.get("fs", defaults.fs)),
-        window_sec=float(pre.get("window_sec", defaults.window_sec)),
-        window_samples=int(pre.get("window_samples", defaults.window_samples)),
-        step_sec=float(pre.get("step_sec", defaults.step_sec)),
-        step_samples=int(pre.get("step_samples", defaults.step_samples)),
-        notch_hz=float(pre.get("notch_hz", defaults.notch_hz)),
-        l_freq_hz=float(pre.get("l_freq_hz", defaults.l_freq_hz)),
-        h_freq_hz=float(pre.get("h_freq_hz", defaults.h_freq_hz)),
-        iqr_floor_uv=float(pre.get("iqr_floor_uv", defaults.iqr_floor_uv)),
-        broken_channel_uv=float(pre.get("broken_channel_uv", defaults.broken_channel_uv)),
-        flat_channel_std_uv=float(pre.get("flat_channel_std_uv", defaults.flat_channel_std_uv)),
-        standard_10_20=tuple(pre.get("channels", defaults.standard_10_20)),
-        left_idx=tuple(pre.get("left_idx", defaults.left_idx)),
-        right_idx=tuple(pre.get("right_idx", defaults.right_idx)),
-        cwt_freqs=tuple(float(f) for f in pre.get("cwt_freqs", defaults.cwt_freqs)),
-        montage_mode=str(pre.get("montage_mode", defaults.montage_mode)),
-    )
+    return build_signal_config_from_meta(meta)
 
 
 def _select_eval_edfs(
@@ -800,8 +781,8 @@ def compute_calibration_and_paz(
     one_hot[row_idx, y_true] = 1.0
     brier_multi = float(np.mean(np.sum((probs.astype(np.float64) - one_hot) ** 2, axis=1)))
 
-    lsm_raw = log_softmax(logits.astype(np.float64), axis=1)
-    nll_multi = float(-np.mean(lsm_raw[row_idx, y_true]))
+    # Deployed multiclass NLL directly from deployed calibrated probabilities
+    nll_multi = float(-np.mean(np.log(np.clip(probs.astype(np.float64)[row_idx, y_true], 1e-12, 1.0))))
     p_clip = np.clip(p_sspe, 1e-7, 1.0 - 1e-7)
     nll_bin = float(-np.mean(y_bin * np.log(p_clip) + (1.0 - y_bin) * np.log(1.0 - p_clip)))
 
@@ -828,9 +809,10 @@ def compute_calibration_and_paz(
     risks_b = np.cumsum(err_bin[order_b]) / ranks
     aurc_bin = float(np.mean(risks_b))
 
-    paz_mask = (p_sspe >= paz_low) & (p_sspe < paz_high)
+    eff_paz_low = max(float(paz_low), float(threshold)) if float(threshold) < float(paz_high) else float(paz_low)
+    paz_mask = (p_sspe >= eff_paz_low) & (p_sspe < paz_high)
     conf_mask = p_sspe >= paz_high
-    low_mask = p_sspe < paz_low
+    low_mask = p_sspe < eff_paz_low
 
     def _zone_stats(mask: np.ndarray, is_positive_call: bool) -> dict[str, Any]:
         cnt = int(np.sum(mask))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import zipfile
 from typing import Any, Mapping, Sequence
 
@@ -25,7 +26,10 @@ class WaveformStore:
         self.is_legacy_npz = self.path.lower().endswith(".npz") and os.path.isfile(self.path)
         self._zip_file: zipfile.ZipFile | None = None
         self._zip_names: set[str] | None = None
+        self._zip_lock = threading.Lock()
         self._index_df: pd.DataFrame | None = None
+        self._bid_to_shard: dict[str, str] = {}
+        self._pat_to_shard: dict[str, str] = {}
 
         if self.is_legacy_npz:
             self._zip_file = zipfile.ZipFile(self.path, mode="r")
@@ -34,6 +38,20 @@ class WaveformStore:
             index_path = os.path.join(self.path, "index.parquet")
             if os.path.isfile(index_path):
                 self._index_df = pd.read_parquet(index_path)
+                self._rebuild_lookup_caches()
+
+    def _rebuild_lookup_caches(self) -> None:
+        if self._index_df is None or self._index_df.empty:
+            self._bid_to_shard = {}
+            self._pat_to_shard = {}
+            return
+        self._bid_to_shard = dict(
+            zip(self._index_df["Burst_ID"].astype(str), self._index_df["shard_file"].astype(str))
+        )
+        dedup_p = self._index_df.drop_duplicates(subset=["Patient_ID"], keep="last")
+        self._pat_to_shard = dict(
+            zip(dedup_p["Patient_ID"].astype(str), dedup_p["shard_file"].astype(str))
+        )
 
     def __enter__(self) -> WaveformStore:
         return self
@@ -41,10 +59,44 @@ class WaveformStore:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def close(self) -> None:
         if self._zip_file is not None:
-            self._zip_file.close()
-            self._zip_file = None
+            with self._zip_lock:
+                if self._zip_file is not None:
+                    self._zip_file.close()
+                    self._zip_file = None
+
+    @staticmethod
+    def _atomic_write_parquet(df: pd.DataFrame, path: str) -> None:
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            df.to_parquet(tmp_path, index=False)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _atomic_savez_compressed(path: str, arrays: Mapping[str, np.ndarray]) -> None:
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.npz"
+        try:
+            np.savez_compressed(tmp_path, **arrays)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _patient_from_burst_id(burst_id: str) -> str:
@@ -75,7 +127,7 @@ class WaveformStore:
             str(bid): np.asarray(arr, dtype=np.float32)
             for bid, arr in waveforms_by_id.items()
         }
-        np.savez_compressed(shard_path, **cast_dict)
+        self._atomic_savez_compressed(shard_path, cast_dict)
 
         new_rows = pd.DataFrame(
             {
@@ -95,7 +147,8 @@ class WaveformStore:
         else:
             self._index_df = new_rows
 
-        self._index_df.to_parquet(index_path, index=False)
+        self._rebuild_lookup_caches()
+        self._atomic_write_parquet(self._index_df, index_path)
         return shard_path
 
     def save_all(
@@ -123,7 +176,7 @@ class WaveformStore:
         for pat, pat_waves in sorted(grouped.items()):
             shard_name = self._sanitize_shard_name(pat)
             shard_path = os.path.join(self.path, shard_name)
-            np.savez_compressed(shard_path, **pat_waves)
+            self._atomic_savez_compressed(shard_path, pat_waves)
             shard_paths.append(shard_path)
             for bid in pat_waves:
                 index_rows.append(
@@ -137,7 +190,8 @@ class WaveformStore:
         self._index_df = pd.DataFrame(
             index_rows, columns=["Burst_ID", "Patient_ID", "shard_file"]
         )
-        self._index_df.to_parquet(os.path.join(self.path, "index.parquet"), index=False)
+        self._rebuild_lookup_caches()
+        self._atomic_write_parquet(self._index_df, os.path.join(self.path, "index.parquet"))
         return shard_paths
 
     def list_burst_ids(self, patient_id: str | None = None) -> list[str]:
@@ -163,24 +217,22 @@ class WaveformStore:
         entry = f"{burst_id}.npy"
         if entry not in self._zip_names:
             return None
-        with self._zip_file.open(entry, mode="r") as member:
-            arr = np_format.read_array(member, allow_pickle=False)
+        with self._zip_lock:
+            if self._zip_file is None:
+                return None
+            with self._zip_file.open(entry, mode="r") as member:
+                arr = np_format.read_array(member, allow_pickle=False)
         return np.asarray(arr, dtype=np.float32)
 
     def get_waveform(self, burst_id: str, patient_id: str | None = None) -> np.ndarray | None:
-        """Lazily load a single burst waveform as float32 without loading other patients."""
+        """Lazily load a single burst waveform as float32 via O(1) index lookup."""
         if self.is_legacy_npz:
             return self._read_from_legacy_zip(burst_id)
 
-        shard_name: str | None = None
-        if self._index_df is not None:
-            match = self._index_df[self._index_df["Burst_ID"] == burst_id]
-            if len(match) > 0:
-                shard_name = str(match.iloc[0]["shard_file"])
-
+        shard_name: str | None = self._bid_to_shard.get(str(burst_id))
         if shard_name is None:
             pat = patient_id or self._patient_from_burst_id(burst_id)
-            shard_name = self._sanitize_shard_name(pat)
+            shard_name = self._pat_to_shard.get(str(pat)) or self._sanitize_shard_name(pat)
 
         shard_path = os.path.join(self.path, shard_name)
         if not os.path.isfile(shard_path):
@@ -209,11 +261,7 @@ class WaveformStore:
                     result[bid] = arr
             return result
 
-        shard_name = self._sanitize_shard_name(patient_id)
-        if self._index_df is not None:
-            sub = self._index_df[self._index_df["Patient_ID"] == str(patient_id)]
-            if len(sub) > 0:
-                shard_name = str(sub.iloc[0]["shard_file"])
+        shard_name = self._pat_to_shard.get(str(patient_id)) or self._sanitize_shard_name(patient_id)
 
         shard_path = os.path.join(self.path, shard_name)
         if not os.path.isfile(shard_path):
@@ -236,12 +284,22 @@ class WaveformStore:
 
 
 def save_cohort_models(cohort_models: Mapping[str, Any], path: str = "cohort_models.joblib") -> str:
-    """Persist fitted cohort clustering / PCA / GMM / HMM / PaCMAP models via joblib."""
-    out_dir = os.path.dirname(os.path.abspath(path))
+    """Persist fitted cohort clustering / PCA / GMM / HMM / PaCMAP models atomically via joblib."""
+    abs_path = os.path.abspath(path)
+    out_dir = os.path.dirname(abs_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    joblib.dump(dict(cohort_models), path, compress=3)
-    return os.path.abspath(path)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        joblib.dump(dict(cohort_models), tmp_path, compress=3)
+        os.replace(tmp_path, abs_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return abs_path
 
 
 def load_cohort_models(path: str = "cohort_models.joblib") -> dict[str, Any]:

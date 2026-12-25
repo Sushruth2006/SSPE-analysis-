@@ -344,6 +344,7 @@ def harvest_edf_annotations(
                         }
                     )
     finally:
+        raw.close()
         del raw
 
     return out
@@ -365,6 +366,7 @@ def _compute_core_window_stats(
             "med_p2p_uv": 0.0,
             "q75_p2p_uv": 0.0,
             "max_p2p_uv": 0.0,
+            "top1_top2_ratio": 1.0,
             "spatial_generality": 0.0,
             "pop_ratio": 1.0,
             "electrode_pop_ratio": float(np.log1p(1.0)),
@@ -470,38 +472,59 @@ def _compute_core_window_stats(
     p_slow = float(np.sum(psd[(freqs >= 0.5) & (freqs <= 2.2)]))
     p_hb = float(np.sum(psd[(freqs >= 20.0) & (freqs <= 30.0)]))
 
-    # Bilateral Synchrony Index: lag-tolerant (<=0.25s) & hemisphere RMS balance so slight
-    # inter-hemispheric phase lag doesn't zero out generalized bursts while unilateral LPDs stay low
-    left_i = np.asarray(sig_cfg.left_idx, dtype=np.int64)
-    right_i = np.asarray(sig_cfg.right_idx, dtype=np.int64)
-    l_good = eval_mask[left_i]
-    r_good = eval_mask[right_i]
-    if np.any(l_good) and np.any(r_good):
-        lm = np.mean(core[left_i[l_good]], axis=0).astype(np.float64, copy=False)
-        rm = np.mean(core[right_i[r_good]], axis=0).astype(np.float64, copy=False)
-        lm = lm - np.mean(lm)
-        rm = rm - np.mean(rm)
-        rms_l = float(np.sqrt(np.mean(lm * lm)))
-        rms_r = float(np.sqrt(np.mean(rm * rm)))
-        lr_balance = min(rms_l, rms_r) / max(rms_l, rms_r, 1e-8)
-
-        max_lag = min(int(round(0.25 * fs)), n_t // 4)
-        lag_step = max(1, fs // 32)
-        best_signed_r = -1.0
+    # Reference-invariant lag-tolerant Double-Banana Bilateral Synchrony Index (8 homologous bipolar pairs):
+    # Subtracting adjacent scalp electrodes cancels Average-Reference (CAR) zero-sum anti-correlation identically.
+    # Averaging SIGNED pair correlations at each shared inter-hemispheric lag ensures random-polarity movement
+    # artifacts cancel to ~0 while true bilaterally synchronous Radermecker complexes stay strongly positive.
+    ch_map = {c: idx for idx, c in enumerate(sig_cfg.standard_10_20)}
+    bipolar_homologous_names = (
+        (("Fp1", "F3"), ("Fp2", "F4")),
+        (("F3", "C3"), ("F4", "C4")),
+        (("C3", "P3"), ("C4", "P4")),
+        (("P3", "O1"), ("P4", "O2")),
+        (("Fp1", "F7"), ("Fp2", "F8")),
+        (("F7", "T3"), ("F8", "T4")),
+        (("T3", "T5"), ("T4", "T6")),
+        (("T5", "O1"), ("T6", "O2")),
+    )
+    max_lag = min(int(round(0.25 * fs)), n_t // 4)
+    lag_step = max(1, fs // 32)
+    valid_pair_sigs: list[tuple[np.ndarray, np.ndarray, float]] = []
+    for (la_n, lb_n), (ra_n, rb_n) in bipolar_homologous_names:
+        la_i, lb_i, ra_i, rb_i = ch_map[la_n], ch_map[lb_n], ch_map[ra_n], ch_map[rb_n]
+        if not (eval_mask[la_i] and eval_mask[lb_i] and eval_mask[ra_i] and eval_mask[rb_i]):
+            continue
+        dl = (core[la_i] - core[lb_i]).astype(np.float64, copy=False)
+        dr = (core[ra_i] - core[rb_i]).astype(np.float64, copy=False)
+        dl = dl - np.mean(dl)
+        dr = dr - np.mean(dr)
+        rms_l = float(np.sqrt(np.mean(dl * dl)))
+        rms_r = float(np.sqrt(np.mean(dr * dr)))
+        if rms_l <= 1e-8 or rms_r <= 1e-8:
+            continue
+        lr_bal = min(rms_l, rms_r) / max(rms_l, rms_r, 1e-8)
+        valid_pair_sigs.append((dl, dr, lr_bal))
+    if valid_pair_sigs:
+        best_signed_bsi = -1.0
         for lag in range(-max_lag, max_lag + 1, lag_step):
-            if lag == 0:
-                la, ra = lm, rm
-            elif lag > 0:
-                la, ra = lm[:-lag], rm[lag:]
-            else:
-                k = -lag
-                la, ra = lm[k:], rm[:-k]
-            denom_lr = float(np.sqrt(np.sum(la * la) * np.sum(ra * ra)))
-            if denom_lr > 1e-12:
-                r_val = float(np.sum(la * ra)) / denom_lr
-                if r_val > best_signed_r:
-                    best_signed_r = r_val
-        bsi = float(max(best_signed_r, 0.0) * (0.4 + 0.6 * lr_balance))
+            lag_vals: list[float] = []
+            for dl, dr, lr_bal in valid_pair_sigs:
+                if lag == 0:
+                    la_s, ra_s = dl, dr
+                elif lag > 0:
+                    la_s, ra_s = dl[:-lag], dr[lag:]
+                else:
+                    k = -lag
+                    la_s, ra_s = dl[k:], dr[:-k]
+                den_lr = float(np.sqrt(np.sum(la_s * la_s) * np.sum(ra_s * ra_s)))
+                if den_lr > 1e-12:
+                    rv = float(np.sum(la_s * ra_s)) / den_lr
+                    lag_vals.append(rv * (0.4 + 0.6 * lr_bal))
+            if lag_vals:
+                mean_lag = float(np.mean(lag_vals))
+                if mean_lag > best_signed_bsi:
+                    best_signed_bsi = mean_lag
+        bsi = float(max(best_signed_bsi, 0.0))
     else:
         bsi = 0.0
 
@@ -691,41 +714,57 @@ def _compute_core_window_stats_batch(
             pslw_r = psd[:, f_slw_m].sum(dim=1) / p_tot
             phb_r = psd[:, f_hb_m].sum(dim=1) / p_tot
 
-            # Batched lag-tolerant BSI
-            l_good = eval_mask[:, left_i]
-            r_good = eval_mask[:, right_i]
-            both_hem = l_good.any(dim=1) & r_good.any(dim=1)
-            l_cnt = torch.clamp(l_good.sum(dim=1), min=1).to(X_safe.dtype)[:, None]
-            r_cnt = torch.clamp(r_good.sum(dim=1), min=1).to(X_safe.dtype)[:, None]
-            lm = (X_safe[:, left_i, :] * l_good[:, :, None].to(X_safe.dtype)).sum(dim=1) / l_cnt
-            rm = (X_safe[:, right_i, :] * r_good[:, :, None].to(X_safe.dtype)).sum(dim=1) / r_cnt
-            lm = lm - lm.mean(dim=1, keepdim=True)
-            rm = rm - rm.mean(dim=1, keepdim=True)
-            rms_l = torch.sqrt((lm * lm).mean(dim=1))
-            rms_r = torch.sqrt((rm * rm).mean(dim=1))
-            lr_bal = torch.minimum(rms_l, rms_r) / torch.clamp(torch.maximum(rms_l, rms_r), min=1e-8)
-
-            best_r = torch.full((B,), -1.0, device=dev, dtype=X_safe.dtype)
+            # Reference-invariant batched lag-tolerant Double-Banana BSI across 8 homologous bipolar pairs
+            # Average SIGNED pair correlations at each shared lag so random-polarity movement cancels to ~0
+            bip_pairs_idx = (
+                (ch_names.index("Fp1"), ch_names.index("F3"), ch_names.index("Fp2"), ch_names.index("F4")),
+                (ch_names.index("F3"), ch_names.index("C3"), ch_names.index("F4"), ch_names.index("C4")),
+                (ch_names.index("C3"), ch_names.index("P3"), ch_names.index("C4"), ch_names.index("P4")),
+                (ch_names.index("P3"), ch_names.index("O1"), ch_names.index("P4"), ch_names.index("O2")),
+                (ch_names.index("Fp1"), ch_names.index("F7"), ch_names.index("Fp2"), ch_names.index("F8")),
+                (ch_names.index("F7"), ch_names.index("T3"), ch_names.index("F8"), ch_names.index("T4")),
+                (ch_names.index("T3"), ch_names.index("T5"), ch_names.index("T4"), ch_names.index("T6")),
+                (ch_names.index("T5"), ch_names.index("O1"), ch_names.index("T6"), ch_names.index("O2")),
+            )
+            dl_list, dr_list, ok_list, bal_list = [], [], [], []
+            for la_i, lb_i, ra_i, rb_i in bip_pairs_idx:
+                p_ok = eval_mask[:, la_i] & eval_mask[:, lb_i] & eval_mask[:, ra_i] & eval_mask[:, rb_i]
+                dl = X_safe[:, la_i, :] - X_safe[:, lb_i, :]
+                dr = X_safe[:, ra_i, :] - X_safe[:, rb_i, :]
+                dl = dl - dl.mean(dim=1, keepdim=True)
+                dr = dr - dr.mean(dim=1, keepdim=True)
+                rms_l = torch.sqrt((dl * dl).mean(dim=1))
+                rms_r = torch.sqrt((dr * dr).mean(dim=1))
+                p_ok = p_ok & (rms_l > 1e-8) & (rms_r > 1e-8)
+                lr_bal = torch.minimum(rms_l, rms_r) / torch.clamp(torch.maximum(rms_l, rms_r), min=1e-8)
+                dl_list.append(dl)
+                dr_list.append(dr)
+                ok_list.append(p_ok)
+                bal_list.append(0.4 + 0.6 * lr_bal)
+            DL = torch.stack(dl_list, dim=1)   # (B, 8, L)
+            DR = torch.stack(dr_list, dim=1)   # (B, 8, L)
+            POK = torch.stack(ok_list, dim=1)  # (B, 8)
+            BAL = torch.stack(bal_list, dim=1) # (B, 8)
+            pok_f = POK.to(X_safe.dtype)
+            pok_cnt = pok_f.sum(dim=1)
+            best_bsi = torch.full((B,), -1.0, device=dev, dtype=X_safe.dtype)
             for lag in lags:
                 if lag == 0:
-                    la, ra = lm, rm
+                    la_s, ra_s = DL, DR
                 elif lag > 0:
-                    la, ra = lm[:, :-lag], rm[:, lag:]
+                    la_s, ra_s = DL[:, :, :-lag], DR[:, :, lag:]
                 else:
                     k = -lag
-                    la, ra = lm[:, k:], rm[:, :-k]
-                den_lr = torch.sqrt((la * la).sum(dim=1) * (ra * ra).sum(dim=1))
+                    la_s, ra_s = DL[:, :, k:], DR[:, :, :-k]
+                den_lr = torch.sqrt((la_s * la_s).sum(dim=2) * (ra_s * ra_s).sum(dim=2))
                 rv = torch.where(
-                    den_lr > 1e-12,
-                    (la * ra).sum(dim=1) / torch.clamp(den_lr, min=1e-12),
-                    torch.full_like(den_lr, -1.0),
+                    POK & (den_lr > 1e-12),
+                    (la_s * ra_s).sum(dim=2) / torch.clamp(den_lr, min=1e-12),
+                    torch.zeros_like(den_lr),
                 )
-                best_r = torch.maximum(best_r, rv)
-            bsi = torch.where(
-                both_hem,
-                torch.clamp(best_r, min=0.0) * (0.4 + 0.6 * lr_bal),
-                torch.zeros_like(best_r),
-            )
+                lag_mean = (rv * BAL * pok_f).sum(dim=1) / torch.clamp(pok_cnt, min=1.0)
+                best_bsi = torch.maximum(best_bsi, lag_mean)
+            bsi = torch.where(pok_cnt > 0.0, torch.clamp(best_bsi, min=0.0), torch.zeros_like(best_bsi))
 
             # Zero out non-flat=False entries uniformly
             zero_f = torch.zeros(B, device=dev, dtype=X_safe.dtype)
@@ -1783,6 +1822,13 @@ def detect_stage3_sspe(
         r.pop("_pk16", None)
         r.pop("_hilbw", None)
 
+    # Clinical periodicity guard: Radermecker complexes are periodic; a lone isolated
+    # non-JERK event with zero recurrence across the recording is demoted to AMBIGUOUS_SKIP.
+    if len(sspe_out) == 1 and not str(sspe_out[0].get("source", "")).startswith("stage1_jerk_anchor"):
+        lone = sspe_out.pop(0)
+        lone["trial_type"] = "AMBIGUOUS_SKIP"
+        ambig_out.append(lone)
+
     return {
         "sspe": sspe_out,
         "ambiguous": ambig_out,
@@ -1898,7 +1944,6 @@ def _merge_with_human_tsv(
     Merge auto-detected events with human gold-standard `*_events.tsv` labels.
     Human labels ALWAYS take precedence within +-`merge_tol_sec` (never edits source TSV).
     """
-    raw_human = pd.read_csv(human_tsv_path, sep="\t")
     parsed = parse_bids_events(human_tsv_path)
 
     human_rows: list[dict[str, Any]] = []
@@ -2174,17 +2219,24 @@ def evaluate_detection_against_human(
     # Filter predicted SSPE events inside active_spans
     pred_sspe = pred_df[pred_df["trial_type"].astype(str).str.upper() == "SSPE"].copy()
     if len(pred_sspe) > 0:
-        pred_center = np.where(
-            np.isfinite(pd.to_numeric(pred_sspe.get("t_peak", np.nan), errors="coerce")),
-            pd.to_numeric(pred_sspe["t_peak"], errors="coerce"),
-            pd.to_numeric(pred_sspe["onset"], errors="coerce") + 0.5 * pd.to_numeric(pred_sspe["duration"], errors="coerce"),
+        t_peak_s = (
+            pd.to_numeric(pred_sspe["t_peak"], errors="coerce")
+            if "t_peak" in pred_sspe.columns
+            else pd.Series(np.nan, index=pred_sspe.index, dtype=float)
         )
+        fallback_ctr = pd.to_numeric(pred_sspe["onset"], errors="coerce") + 0.5 * pd.to_numeric(
+            pred_sspe["duration"], errors="coerce"
+        ).fillna(0.0)
+        pred_center = np.where(np.isfinite(t_peak_s.to_numpy(dtype=np.float64)), t_peak_s.to_numpy(dtype=np.float64), fallback_ctr.to_numpy(dtype=np.float64))
         pred_sspe = pred_sspe.assign(_center=pred_center)
         in_span = pred_sspe["_center"].apply(
-            lambda tc: any(a <= float(tc) <= b for a, b in active_spans)
+            lambda tc: np.isfinite(tc) and any(a <= float(tc) <= b for a, b in active_spans)
         )
         pred_sspe = pred_sspe[in_span]
-        pred_sspe = pred_sspe.sort_values("auto_conf", ascending=False).reset_index(drop=True)
+        if "auto_conf" in pred_sspe.columns:
+            pred_sspe = pred_sspe.sort_values("auto_conf", ascending=False).reset_index(drop=True)
+        else:
+            pred_sspe = pred_sspe.sort_values("_center", ascending=True).reset_index(drop=True)
 
     n_gt = len(sspe_gt)
     gt_on = sspe_gt["onset"].to_numpy(dtype=np.float64) if n_gt else np.empty(0)

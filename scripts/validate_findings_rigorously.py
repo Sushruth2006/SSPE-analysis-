@@ -23,7 +23,7 @@ from typing import Any
 import mne
 import numpy as np
 import pandas as pd
-from scipy.stats import kruskal, mannwhitneyu, spearmanr
+from scipy.stats import kruskal, mannwhitneyu, spearmanr, wilcoxon
 from sklearn.decomposition import NMF
 from sklearn.metrics import roc_auc_score
 from sklearn.mixture import GaussianMixture
@@ -33,7 +33,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from sspe_core.stats import aggregate_patient_level, _benjamini_hochberg, _cliffs_delta
-from sspe_core.utils import deduplicate_edf_paths, extract_patient_id
+from sspe_core.utils import (
+    compute_deidentified_subject_hash,
+    deduplicate_edf_paths,
+    extract_patient_id,
+)
 
 
 def _partial_spearman(x: np.ndarray, y: np.ndarray, covariates: np.ndarray) -> tuple[float, float]:
@@ -66,35 +70,36 @@ def main() -> int:
         rec_id = extract_patient_id(p)
         try:
             raw = mne.io.read_raw_edf(p, preload=False, verbose="ERROR")
-            md = raw.info.get("meas_date")
-            si = raw.info.get("subject_info") or {}
-            # Strictly salted hash of identity fields ONLY to count duplicate humans (never stored/printed!)
-            name_tok = f"{si.get('first_name','')}|{si.get('last_name','')}|{si.get('his_id','')}|{si.get('birthday','')}|{si.get('sex','')}".strip().lower()
-            has_real_id = any(
-                str(si.get(k, "") or "").strip().lower() not in ("", "x", "unknown", "none")
-                for k in ("first_name", "last_name")
-            )
-            subj_hash = hashlib.sha256(name_tok.encode("utf-8")).hexdigest()[:12] if has_real_id else f"anon_{rec_id}"
-            ch_sample = ",".join(raw.ch_names[:3])
-            has_ar = any("-ar" in c.lower() for c in raw.ch_names)
-            has_ref = any("-ref" in c.lower() for c in raw.ch_names)
-            bday = si.get("birthday")
-            age = np.nan
-            if md is not None and bday is not None:
-                bdate = bday if isinstance(bday, dt.date) else dt.date(*bday[:3])
-                ca = (md.date() - bdate).days / 365.25
-                if 0.5 <= ca <= 85.0:
-                    age = round(float(ca), 2)
+            try:
+                md = raw.info.get("meas_date")
+                si = raw.info.get("subject_info") or {}
+                strict_hash = compute_deidentified_subject_hash(si, fallback_id=None)
+                has_real_id = strict_hash is not None
+                subj_hash = strict_hash or f"anon_{rec_id}"
+                has_ar = any("-ar" in c.lower() for c in raw.ch_names)
+                has_ref = any("-ref" in c.lower() for c in raw.ch_names)
+                bday = si.get("birthday")
+                age = np.nan
+                if md is not None and bday is not None:
+                    bdate = bday.date() if isinstance(bday, dt.datetime) else (bday if isinstance(bday, dt.date) else dt.date(*bday[:3]))
+                    ca = (md.date() - bdate).days / 365.25
+                    if 0.5 <= ca <= 85.0:
+                        age = round(float(ca), 2)
+                orig_sfreq = float(raw.info["sfreq"])
+                dur_sec = float(raw.times[-1])
+                n_ch = len(raw.ch_names)
+            finally:
+                raw.close()
             edf_meta_rows.append(
                 {
                     "Patient_ID": rec_id,
                     "subj_hash": subj_hash,
                     "has_real_id": has_real_id,
                     "year": int(md.year) if md is not None else np.nan,
-                    "orig_sfreq": float(raw.info["sfreq"]),
-                    "dur_sec": float(raw.times[-1]),
+                    "orig_sfreq": orig_sfreq,
+                    "dur_sec": dur_sec,
                     "ch_style": "AR" if has_ar else ("REF" if has_ref else "PLAIN"),
-                    "n_ch": len(raw.ch_names),
+                    "n_ch": n_ch,
                     "hdr_age": age,
                     "is_sub_c_s": rec_id.lower().startswith("sub_c_s_"),
                 }
@@ -119,7 +124,7 @@ def main() -> int:
     print(f"Kept recordings: {len(pat_m)} | Unique subject hashes: {n_unique_humans_est} | Potential repeat recordings: {n_repeat_recs}")
     print(f"Duplicate subject hashes (>1 rec): {len(dup_hashes)} unique subjects accounting for {int(dup_hashes.sum())} recordings")
     print(f"Numeric stem overlap between sub_c_XXX and sub_c_s_XXX: {len(num_overlap)} ({num_overlap[:10]})")
-    print("Channel naming styles in kept 341:", pat_m["ch_style"].value_counts().to_dict())
+    print(f"Channel naming styles in kept {len(pat_m)}:", pat_m["ch_style"].value_counts().to_dict())
     print("Orig sfreq distribution:", pat_m["orig_sfreq"].round(1).value_counts().to_dict())
 
     report["pillar1_duplicates"] = {
@@ -166,19 +171,21 @@ def main() -> int:
     print("Age group x ch_style crosstab:\n", pd.crosstab(age_sub["Age_Years"] >= 12.0, age_sub["ch_style"]))
 
     age_audit_rows = []
+    pac_col = "PAC_Patient_Pooled_MI" if ("PAC_Patient_Pooled_MI" in pat_unique.columns and pat_unique["PAC_Patient_Pooled_MI"].abs().max() > 1e-9) else "PAC_Modulation_Index"
     age_metrics = [
         ("Peak_to_Peak_uV", "Voltage-dependent"),
         ("Suppression_Ratio_SR", "Fixed-15uV voltage-dependent"),
+        ("Aperiodic_1f_Exponent", "SCALE-INVARIANT (log-log slope)"),
         ("HMM_Burnout_Fraction", "Uses Amp + SR"),
         ("Inter_Burst_Interval_s", "SCALE-INVARIANT"),
-        ("PAC_Modulation_Index", "SCALE-INVARIANT (phase-amp)"),
+        (pac_col, "SCALE-INVARIANT (unbiased pooled PAC)"),
         ("Relative_Amplitude_SNR", "SCALE-INVARIANT"),
         ("CWT_Suppression_dB", "SCALE-INVARIANT (dB ratio)"),
         ("CWT_Delta_PLV", "SCALE-INVARIANT (phase)"),
         ("PreBurst_Vigilance_Ratio", "SCALE-INVARIANT (band ratio)"),
         ("Sample_Entropy_Cz", "SCALE-INVARIANT (r=0.2*std)"),
         ("Relative_Delta_Ratio", "SCALE-INVARIANT"),
-        ("Bilateral_Synchrony_BSI", "SCALE-INVARIANT"),
+        ("Bilateral_Synchrony_BSI", "SCALE-INVARIANT (Double-Banana)"),
         ("Periodicity_Index_PI", "SCALE-INVARIANT"),
     ]
     for col, scale_tag in age_metrics:
@@ -224,9 +231,9 @@ def main() -> int:
     # PILLAR 3: PAC CIRCULARITY & SHARP-WAVE HARMONIC LEAKAGE AUDIT
     # ==========================================================================
     print("\n================ PILLAR 3: PAC CIRCULARITY & SHARP-WAVE HARMONIC AUDIT ================")
-    # 3a. PAC vs NON-CIRCULAR Jabbour Stage (which never uses PAC!) on unique humans
+    # 3a. PAC vs NON-CIRCULAR Jabbour Stage (which never uses PAC!) on unique humans (unbiased pooled PAC)
     grp_vals = [
-        pat_unique.loc[pat_unique["Clinical_Jabbour_Stage"] == st, "PAC_Modulation_Index"].dropna().to_numpy()
+        pat_unique.loc[pat_unique["Clinical_Jabbour_Stage"] == st, pac_col].dropna().to_numpy()
         for st in ("Stage I (Early)", "Stage II (Classic)", "Stage III (Severe)")
     ]
     kw_jab, p_jab = kruskal(*[g for g in grp_vals if len(g) > 0])
@@ -235,33 +242,33 @@ def main() -> int:
         for st, v in zip(("Stage I (Early)", "Stage II (Classic)", "Stage III (Severe)"), grp_vals)
         if len(v) > 0
     }
-    print(f"NON-CIRCULAR Jabbour Stage vs PAC_Modulation_Index (unique n={len(pat_unique)}): KW={kw_jab:.2f}, p={p_jab:.4g}, medians={jab_meds}")
+    print(f"NON-CIRCULAR Jabbour Stage vs {pac_col} (unique n={len(pat_unique)}): KW={kw_jab:.2f}, p={p_jab:.4g}, medians={jab_meds}")
 
     # 3b. Fit a strictly PAC-FREE GMM (only Voltage, IBI, PI, SR, BSI) and test PAC across those independent clusters
     pac_free_cols = ["Peak_to_Peak_uV", "Inter_Burst_Interval_s", "Periodicity_Index_PI", "Suppression_Ratio_SR", "Bilateral_Synchrony_BSI"]
-    pf_sub = pat_unique[pac_free_cols + ["PAC_Modulation_Index", "PAC_Surrogate_Z", "Sharpness"]].apply(pd.to_numeric, errors="coerce").dropna()
+    pf_sub = pat_unique[pac_free_cols + [pac_col, "PAC_Surrogate_Z", "Sharpness"]].apply(pd.to_numeric, errors="coerce").dropna()
     X_pf = (pf_sub[pac_free_cols].to_numpy() - pf_sub[pac_free_cols].mean().to_numpy()) / (pf_sub[pac_free_cols].std().to_numpy() + 1e-8)
     gmm_pf = GaussianMixture(n_components=3, random_state=42, n_init=10).fit_predict(X_pf)
-    pf_groups = [pf_sub["PAC_Modulation_Index"].to_numpy()[gmm_pf == k] for k in range(3)]
+    pf_groups = [pf_sub[pac_col].to_numpy()[gmm_pf == k] for k in range(3)]
     kw_pf, p_pf = kruskal(*pf_groups)
-    print(f"STRICTLY PAC-FREE GMM (3 clusters on Amp/IBI/PI/SR/BSI) vs PAC_MI: KW={kw_pf:.2f}, p={p_pf:.4g}, meds={[round(float(np.median(g)),5) for g in pf_groups]}")
+    print(f"STRICTLY PAC-FREE GMM (3 clusters on Amp/IBI/PI/SR/BSI) vs {pac_col}: KW={kw_pf:.2f}, p={p_pf:.4g}, meds={[round(float(np.median(g)),5) for g in pf_groups]}")
 
     # 3c. Sharp-Wave Harmonic Confounder Check (Kramer 2008 / Jensen 2016)
-    pac_sub = pat_unique[["PAC_Modulation_Index", "PAC_Surrogate_Z", "Sharpness", "Peak_to_Peak_uV", "Suppression_Ratio_SR", "CWT_Delta_PLV", "Relative_Delta_Ratio"]].apply(pd.to_numeric, errors="coerce").dropna()
-    r_sh, p_sh = spearmanr(pac_sub["PAC_Modulation_Index"], pac_sub["Sharpness"])
-    r_amp, p_amp = spearmanr(pac_sub["PAC_Modulation_Index"], pac_sub["Peak_to_Peak_uV"])
-    r_sr, p_sr = spearmanr(pac_sub["PAC_Modulation_Index"], pac_sub["Suppression_Ratio_SR"])
+    pac_sub = pat_unique[[pac_col, "PAC_Surrogate_Z", "Sharpness", "Peak_to_Peak_uV", "Suppression_Ratio_SR", "CWT_Delta_PLV", "Relative_Delta_Ratio"]].apply(pd.to_numeric, errors="coerce").dropna()
+    r_sh, p_sh = spearmanr(pac_sub[pac_col], pac_sub["Sharpness"])
+    r_amp, p_amp = spearmanr(pac_sub[pac_col], pac_sub["Peak_to_Peak_uV"])
+    r_sr, p_sr = spearmanr(pac_sub[pac_col], pac_sub["Suppression_Ratio_SR"])
     r_sr_ctrl, p_sr_ctrl = _partial_spearman(
-        pac_sub["PAC_Modulation_Index"].to_numpy(),
+        pac_sub[pac_col].to_numpy(),
         pac_sub["Suppression_Ratio_SR"].to_numpy(),
         pac_sub[["Sharpness", "Peak_to_Peak_uV"]].to_numpy(),
     )
     r_sh_z, p_sh_z = spearmanr(pac_sub["PAC_Surrogate_Z"], pac_sub["Sharpness"])
     # Also check Age vs PAC controlling for Sharpness + Peak_to_Peak_uV!
-    age_pac = age_sub[["Age_Years", "PAC_Modulation_Index", "Sharpness", "Peak_to_Peak_uV"]].apply(pd.to_numeric, errors="coerce").dropna()
+    age_pac = age_sub[["Age_Years", pac_col, "Sharpness", "Peak_to_Peak_uV"]].apply(pd.to_numeric, errors="coerce").dropna()
     r_age_pac_ctrl, p_age_pac_ctrl = _partial_spearman(
         age_pac["Age_Years"].to_numpy(),
-        age_pac["PAC_Modulation_Index"].to_numpy(),
+        age_pac[pac_col].to_numpy(),
         age_pac[["Sharpness", "Peak_to_Peak_uV"]].to_numpy(),
     )
     print(f"Sharp-wave harmonic check -> PAC_MI vs Sharpness: rho={r_sh:+.3f} (p={p_sh:.4g}) | PAC_Z vs Sharpness: rho={r_sh_z:+.3f} (p={p_sh_z:.4g})")
@@ -312,25 +319,30 @@ def main() -> int:
         for col in lag1_real:
             v = pd.to_numeric(grp[col], errors="coerce").to_numpy(dtype=np.float64)
             v = v[np.isfinite(v)]
-            if len(v) >= 15 and np.std(v) > 1e-8:
+            if len(v) >= 15 and np.std(v[:-1]) > 1e-8 and np.std(v[1:]) > 1e-8:
                 r1 = float(np.corrcoef(v[:-1], v[1:])[0, 1])
                 if np.isfinite(r1):
-                    lag1_real[col].append(r1)
-                    perm_v = rng.permutation(v)
-                    r1s = float(np.corrcoef(perm_v[:-1], perm_v[1:])[0, 1])
-                    if np.isfinite(r1s):
-                        lag1_shuf[col].append(r1s)
+                    shuf_rs = []
+                    for _ in range(25):
+                        perm_v = rng.permutation(v)
+                        if np.std(perm_v[:-1]) > 1e-8 and np.std(perm_v[1:]) > 1e-8:
+                            rs = float(np.corrcoef(perm_v[:-1], perm_v[1:])[0, 1])
+                            if np.isfinite(rs):
+                                shuf_rs.append(rs)
+                    if shuf_rs:
+                        lag1_real[col].append(r1)
+                        lag1_shuf[col].append(float(np.mean(shuf_rs)))
 
-    _, p_persist = mannwhitneyu(same_next_real, same_next_shuf, alternative="greater")
+    _, p_persist = wilcoxon(np.asarray(same_next_real) - np.asarray(same_next_shuf), alternative="greater", zero_method="wilcox")
     print(f"RAW GMM (pre-HMM!) same-state-next-burst rate across {len(same_next_real)} multi-state patients:")
-    print(f"  Real chronological order: median={np.median(same_next_real):.3f} vs Shuffled null: median={np.median(same_next_shuf):.3f} (p={p_persist:.4g})")
+    print(f"  Real chronological order: median={np.median(same_next_real):.3f} vs Shuffled null: median={np.median(same_next_shuf):.3f} (paired Wilcoxon p={p_persist:.4g})")
     lag_summary = {}
     for col in lag1_real:
         med_r = float(np.median(lag1_real[col]))
         med_s = float(np.median(lag1_shuf[col]))
-        _, p_l = mannwhitneyu(lag1_real[col], lag1_shuf[col], alternative="greater")
+        _, p_l = wilcoxon(np.asarray(lag1_real[col]) - np.asarray(lag1_shuf[col]), alternative="greater", zero_method="wilcox")
         lag_summary[col] = {"n_pats": len(lag1_real[col]), "real_lag1_r": round(med_r, 3), "shuf_lag1_r": round(med_s, 3), "p": float(p_l)}
-        print(f"  Lag-1 autocorr {col:25s}: real={med_r:+.3f} vs null={med_s:+.3f} (p={p_l:.4g})")
+        print(f"  Lag-1 autocorr {col:25s}: real={med_r:+.3f} vs null={med_s:+.3f} (paired p={p_l:.4g})")
 
     # Strictly EXOGENOUS (non-HMM!) features comparing Classic vs Burnout within multi-state patients
     exog_cols = ["PreBurst_Vigilance_Ratio", "EMG_HF_Ratio", "Frontal_EOG_Ratio", "Spatial_Generality", "Electrode_Pop_Ratio", "Macro_Periodicity_4_16s", "Fast_Rhythmicity_05_35hz"]
@@ -348,7 +360,7 @@ def main() -> int:
             c_arr = np.array([x[0] for x in diffs])
             d_arr = np.array([x[1] for x in diffs])
             delta, mag = _cliffs_delta(d_arr, c_arr)
-            _, p_e = mannwhitneyu(d_arr, c_arr, alternative="two-sided")
+            _, p_e = wilcoxon(d_arr - c_arr, alternative="two-sided", zero_method="wilcox")
             exog_rows.append({"exog_feature": col, "n_paired_pats": len(diffs), "classic_med": round(float(np.median(c_arr)), 4), "degraded_med": round(float(np.median(d_arr)), 4), "cliffs_delta": round(float(delta), 3), "mag": mag, "p": float(p_e)})
     print("\nStrictly EXOGENOUS (non-HMM!) patient-paired shifts (Degraded vs Classic):")
     print(pd.DataFrame(exog_rows).to_string(index=False))
@@ -444,7 +456,7 @@ def main() -> int:
     missing_from_341 = [extract_patient_id(p) for p in edfs if extract_patient_id(p) not in kept_set]
     suppressed_has_meta = [rid for rid in missing_from_341 if (meta_dir / f"{rid}.json").exists()]
     skipped_no_meta = [rid for rid in missing_from_341 if not (meta_dir / f"{rid}.json").exists()]
-    print(f"\nMissing from 341 kept cohort: {len(missing_from_341)} total")
+    print(f"\nMissing from {len(pat)} kept cohort: {len(missing_from_341)} total")
     print(f"  Skipped due to missing 10-20 channels (no meta): {len(skipped_no_meta)} -> {skipped_no_meta}")
     print(f"  Suppressed by differential gate / 0 bursts (has meta): {len(suppressed_has_meta)} -> {suppressed_has_meta[:15]}")
 

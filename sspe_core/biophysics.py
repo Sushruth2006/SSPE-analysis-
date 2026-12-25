@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from typing import Any, Mapping, Sequence
 
 import numba
 import numpy as np
 import pandas as pd
 from mne.time_frequency import tfr_array_morlet
-from scipy.signal import butter, decimate, filtfilt, hilbert, sosfilt, welch
+from scipy.signal import butter, decimate, hilbert, sosfilt, sosfiltfilt, welch
 from sklearn.decomposition import NMF, PCA
+from sklearn.exceptions import ConvergenceWarning
 
 from sspe_core.config import STANDARD_10_20, SignalConfig
 
@@ -39,7 +41,22 @@ def precompute_recording_cwt_summaries(
     freqs = np.asarray(cfg.cwt_freqs, dtype=np.float64)
     n_cycles = np.clip(freqs / 2.0, 3.0, None)
 
-    c3_c4_cz_volts = (clean_uv[[c3_idx, c4_idx, cz_idx]] / 1e6).reshape(1, 3, -1)
+    n_samples = int(clean_uv.shape[1])
+    c3_c4_cz_uv = clean_uv[[c3_idx, c4_idx, cz_idx]]
+    c3_dead = bool(n_samples == 0 or float(np.std(c3_c4_cz_uv[0])) < cfg.flat_channel_std_uv)
+    c4_dead = bool(n_samples == 0 or float(np.std(c3_c4_cz_uv[1])) < cfg.flat_channel_std_uv)
+
+    # Guard recordings shorter than the longest Morlet wavelet (~5 s at 1 Hz, 3 cycles) via symmetric reflect padding
+    min_cwt_samples = max(64, int(np.ceil(float(np.max(n_cycles / np.maximum(freqs, 0.25))) * float(cfg.fs) * 2.1)))
+    pad_each = 0
+    if n_samples < min_cwt_samples:
+        pad_each = max(1, (min_cwt_samples - n_samples + 1) // 2)
+        pad_mode = "reflect" if n_samples > 1 else "constant"
+        c3_c4_cz_padded = np.pad(c3_c4_cz_uv, ((0, 0), (pad_each, pad_each)), mode=pad_mode)
+    else:
+        c3_c4_cz_padded = c3_c4_cz_uv
+
+    c3_c4_cz_volts = (c3_c4_cz_padded / 1e6).reshape(1, 3, -1)
     # Windows-safe: n_jobs=1 avoids spawning 22 joblib subprocesses for 3 channels
     full_tfr_complex = tfr_array_morlet(
         c3_c4_cz_volts,
@@ -49,32 +66,38 @@ def precompute_recording_cwt_summaries(
         output="complex",
         n_jobs=1,
         verbose="ERROR",
-    )[0]  # (3, F, N)
+    )[0]  # (3, F, N_pad)
+    if pad_each > 0:
+        full_tfr_complex = full_tfr_complex[:, :, pad_each : pad_each + n_samples]
 
     delta_mask = (freqs >= 1.0) & (freqs <= 4.0)
     fast_mask = (freqs >= 8.0) & (freqs <= 30.0)
 
     power_cz_full = (np.abs(full_tfr_complex[2]) ** 2).astype(np.float32, copy=False)
 
-    # Unit-amplitude cross-phase in delta band for O(1) prefix-sum PLV
+    # Unit-amplitude cross-phase in delta band for O(1) prefix-sum PLV (zeroed if C3 or C4 is flatlined)
     c3_delta = full_tfr_complex[0, delta_mask, :]
     c4_delta = full_tfr_complex[1, delta_mask, :]
-    phase_diff = np.angle(c3_delta) - np.angle(c4_delta)
-    unit_phase_diff = np.exp(1j * phase_diff).astype(np.complex128, copy=False)
+    if c3_dead or c4_dead:
+        unit_phase_diff = np.zeros_like(c3_delta, dtype=np.complex128)
+    else:
+        phase_diff = np.angle(c3_delta) - np.angle(c4_delta)
+        unit_phase_diff = np.exp(1j * phase_diff).astype(np.complex128, copy=False)
 
-    n_samples = clean_uv.shape[1]
     n_delta = unit_phase_diff.shape[0]
     csum_plv = np.zeros((n_delta, n_samples + 1), dtype=np.complex128)
-    np.cumsum(unit_phase_diff, axis=1, out=csum_plv[:, 1:])
+    if n_samples > 0:
+        np.cumsum(unit_phase_diff, axis=1, out=csum_plv[:, 1:])
 
-    fast_power_1d = np.mean(power_cz_full[fast_mask, :], axis=0, dtype=np.float64)
+    fast_power_1d = np.mean(power_cz_full[fast_mask, :], axis=0, dtype=np.float64) if n_samples > 0 else np.zeros(1, dtype=np.float64)
     csum_fast = np.zeros(n_samples + 1, dtype=np.float64)
-    np.cumsum(fast_power_1d, out=csum_fast[1:])
+    if n_samples > 0:
+        np.cumsum(fast_power_1d, out=csum_fast[1:])
 
-    global_quiet_fast_power = float(max(np.percentile(fast_power_1d, 25), 1e-12))
-    global_background_baseline = float(max(np.percentile(np.abs(clean_uv), 25), 1.0))
+    global_quiet_fast_power = float(max(np.percentile(fast_power_1d, 25), 1e-24))
+    global_background_baseline = float(max(np.percentile(np.abs(clean_uv), 25), 1.0)) if n_samples > 0 else 1.0
 
-    del full_tfr_complex, unit_phase_diff, c3_delta, c4_delta, phase_diff
+    del full_tfr_complex, unit_phase_diff, c3_delta, c4_delta
 
     return {
         "power_cz_full": power_cz_full,
@@ -224,6 +247,20 @@ def precompute_recording_context_features(
     else:
         clean_uv = np.nan_to_num(data_uv, nan=0.0, posinf=0.0, neginf=0.0)
     n_ch, n_samples = clean_uv.shape
+    if n_samples == 0:
+        empty_16 = np.zeros(1, dtype=np.float32)
+        return {
+            "env_16hz": empty_16,
+            "macro_16hz": empty_16,
+            "fast_16hz": empty_16,
+            "emg_hf_ratio_16hz": empty_16,
+            "hf_emg_ratio_16hz": None,
+            "hb_ratio_16hz": empty_16,
+            "fs": fs,
+            "context_fs": 16,
+            "n_samples": 0,
+            "has_wideband_emg": bool(emg_hf_rms_uv is not None),
+        }
 
     qc_stride = max(1, fs // 64)  # 4 @ 256 Hz for O(N/4) channel QC
     qc_view = clean_uv[:, ::qc_stride]
@@ -310,8 +347,8 @@ def precompute_recording_context_features(
     eeg_blocks = eeg_trimmed.reshape(good_idx.size, n16, step16)
     eeg_med_rms = np.median(np.sqrt(np.mean(eeg_blocks * eeg_blocks, axis=2)), axis=0).astype(np.float64)
 
-    # Since data_uv is 0.5-30 Hz LPF'd, decimating by 2 (128 Hz, Nyq=64 Hz) has zero aliasing
-    decim_hb = 2 if fs >= 200 else 1
+    # Decimate by 2 only when step16 is evenly divisible by 2 to preserve exact 16 Hz block alignment
+    decim_hb = 2 if (fs >= 200 and step16 % 2 == 0) else 1
     fs_hb = float(fs) / float(decim_hb)
     nyq_hb = fs_hb / 2.0
     if nyq_hb > 31.0 and n_samples > 64:
@@ -428,10 +465,14 @@ def extract_window_features_batch(
             "burst_peak_to_peak_uv": np.empty(0, dtype=np.float32),
         }
 
-    # Gather (B, C, W) windows safely
-    raw_wins = np.empty((batch_size, n_channels, win_len), dtype=np.float32)
+    # Gather (B, C, W) windows safely (guarding against partial tail slices)
+    raw_wins = np.zeros((batch_size, n_channels, win_len), dtype=np.float32)
+    total_avail = int(data_uv.shape[1])
     for b_i, s in enumerate(starts):
-        raw_wins[b_i] = data_uv[:, s : s + win_len]
+        s_int = max(0, int(s))
+        e_int = min(total_avail, s_int + win_len)
+        if e_int > s_int:
+            raw_wins[b_i, :, : e_int - s_int] = data_uv[:, s_int:e_int]
 
     finite_mask = np.all(np.isfinite(raw_wins), axis=2)
     raw_wins = np.nan_to_num(raw_wins, nan=0.0, posinf=0.0, neginf=0.0)
@@ -478,7 +519,7 @@ def extract_window_features_batch(
     global_peak_idx = np.clip(starts + peak_sample_idx, 0, n_rec_samples - 1)
     instant_psds = power_cz_full[:, global_peak_idx].T.astype(np.float64, copy=False)  # (B, F)
 
-    total_power_sum = np.sum(instant_psds, axis=1) + 1e-12
+    total_power_sum = np.sum(instant_psds, axis=1) + 1e-24
     delta_ratio = (np.sum(instant_psds[:, delta_mask], axis=1) / total_power_sum).astype(np.float32)
 
     psd_pmf = instant_psds / total_power_sum[:, None]
@@ -535,7 +576,9 @@ def extract_window_features_batch(
         else:
             post_pw = base_pw
 
-        cwt_suppression_db[b_i] = float(10.0 * np.log10((post_pw + 1e-12) / (base_pw + 1e-12)))
+        cwt_suppression_db[b_i] = float(
+            np.clip(10.0 * np.log10((post_pw + 1e-24) / (base_pw + 1e-24)), -40.0, 40.0)
+        )
 
     physics_8d = np.stack(
         [
@@ -602,11 +645,12 @@ def extract_window_features_batch(
                     np.log1p(float(np.mean(f_vals)) / (float(np.mean(p_vals)) + 1e-6))
                 )
 
-            # High-beta 20-30 Hz / 0.5-30 Hz energy ratio on core good channels
+            # High-beta 20-30 Hz / 0.5-30 Hz energy ratio on Hann-windowed core good channels
             core_good = core[g_mask].astype(np.float64, copy=False)
             core_centered = core_good - np.mean(core_good, axis=1, keepdims=True)
+            hann_w = np.hanning(core_centered.shape[1]) if core_centered.shape[1] > 1 else np.ones(1, dtype=np.float64)
             freqs_c = np.fft.rfftfreq(core_centered.shape[1], d=1.0 / float(fs))
-            psd_c = np.median(np.abs(np.fft.rfft(core_centered, axis=1)) ** 2, axis=0)
+            psd_c = np.median(np.abs(np.fft.rfft(core_centered * hann_w[None, :], axis=1)) ** 2, axis=0)
             p_tot_c = float(np.sum(psd_c[(freqs_c >= 0.5) & (freqs_c <= 30.0)]))
             p_hb_c = float(np.sum(psd_c[(freqs_c >= 20.0) & (freqs_c <= 30.0)]))
             hb_ratio_core = float(np.clip(p_hb_c / (p_tot_c + 1e-12), 0.0, 1.0))
@@ -844,7 +888,7 @@ def _sample_entropy_batch_numba(
     for b_idx in numba.prange(n_bursts):
         sig = sub_signals[b_idx]
         std_val = np.std(sig)
-        if std_val < 1e-8 or n_tmpl <= 1:
+        if (not np.isfinite(std_val)) or std_val < 1e-8 or n_tmpl <= 1:
             out[b_idx] = 0.0
             continue
 
@@ -864,7 +908,13 @@ def _sample_entropy_batch_numba(
                     if abs(sig[i + m] - sig[j + m]) <= tol:
                         count_m1 += 2
 
-        out[b_idx] = np.float32(-np.log((count_m1 + 1e-8) / (count_m + 1e-8)))
+        if count_m == 0:
+            out[b_idx] = 0.0
+        elif count_m1 == 0:
+            # Finite upper-bound estimate when m-matches exist with zero (m+1)-matches
+            out[b_idx] = np.float32(np.log(float(count_m)))
+        else:
+            out[b_idx] = np.float32(-np.log(float(count_m1) / float(count_m)))
 
     return out
 
@@ -878,7 +928,7 @@ def compute_sample_entropy_numba(
     """
     Compute anti-aliased decimated Sample Entropy across a batch of Cz burst traces (N, T).
     """
-    signals = np.asarray(cz_signals, dtype=np.float64)
+    signals = np.nan_to_num(np.asarray(cz_signals, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     if signals.ndim == 1:
         signals = signals[None, :]
     if signals.shape[0] == 0:
@@ -938,12 +988,12 @@ def compute_tort_pac_with_surrogates(
         }
 
     nyq = float(fs) / 2.0
-    b_d, a_d = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", analog=False)
-    b_b, a_b = butter(4, [13.0 / nyq, min(30.0, nyq - 0.5) / nyq], btype="band", analog=False)
+    sos_d = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", output="sos")
+    sos_b = butter(4, [13.0 / nyq, min(30.0, nyq - 0.5) / nyq], btype="band", output="sos")
 
     cz_all = aligned_waves[:, cz_idx, :].astype(np.float64, copy=False)
-    delta_all = filtfilt(b_d, a_d, cz_all, axis=1)
-    beta_all = filtfilt(b_b, a_b, cz_all, axis=1)
+    delta_all = sosfiltfilt(sos_d, cz_all, axis=1)
+    beta_all = sosfiltfilt(sos_b, cz_all, axis=1)
 
     phases = np.angle(hilbert(delta_all, axis=1))
     amps = np.abs(hilbert(beta_all, axis=1))
@@ -1051,25 +1101,26 @@ def compute_aperiodic_1f_features(
     intercept1 = y_mean1[:, 0] - slope1 * x_mean
     resid1 = log_p_all - (intercept1[:, None] + slope1[:, None] * log_f[None, :])
 
-    for i in range(n_bursts):
-        r_i = resid1[i]
-        med_r = float(np.median(r_i))
-        mad_r = 1.4826 * float(np.median(np.abs(r_i - med_r))) + 1e-6
-        floor_mask = r_i <= (med_r + 1.5 * mad_r)
-        if int(np.sum(floor_mask)) >= 6:
-            xf = log_f[floor_mask]
-            yf = log_p_all[i, floor_mask]
-            xm = float(np.mean(xf))
-            xc = xf - xm
-            sl = float(np.sum((yf - float(np.mean(yf))) * xc) / (float(np.sum(xc ** 2)) + 1e-12))
-            ic = float(np.mean(yf)) - sl * xm
-        else:
-            sl = float(slope1[i])
-            ic = float(intercept1[i])
+    # Vectorized pass-2 peak-masked OLS across all bursts simultaneously
+    med_r = np.median(resid1, axis=1, keepdims=True)
+    mad_r = 1.4826 * np.median(np.abs(resid1 - med_r), axis=1, keepdims=True) + 1e-6
+    floor_mask = resid1 <= (med_r + 1.5 * mad_r)  # (N, F_fit)
+    w_f = floor_mask.astype(np.float64)
+    n_f = np.sum(w_f, axis=1)
+    has_enough = n_f >= 6.0
+    n_safe = np.maximum(n_f, 1.0)
+    xm2 = (w_f @ log_f) / n_safe
+    ym2 = np.sum(w_f * log_p_all, axis=1) / n_safe
+    dx2 = log_f[None, :] - xm2[:, None]
+    dy2 = log_p_all - ym2[:, None]
+    sl2 = np.sum(w_f * dx2 * dy2, axis=1) / (np.sum(w_f * dx2 * dx2, axis=1) + 1e-12)
+    ic2 = ym2 - sl2 * xm2
+    sl_final = np.where(has_enough, sl2, slope1)
+    ic_final = np.where(has_enough, ic2, intercept1)
 
-        exponents[i] = np.float32(-sl)
-        pred_beta = ic + sl * log_f_beta
-        beta_excess[i] = np.float32(10.0 * float(np.mean(log_p_beta_all[i] - pred_beta)))
+    exponents = (-sl_final).astype(np.float32)
+    pred_beta_all = ic_final[:, None] + sl_final[:, None] * log_f_beta[None, :]
+    beta_excess = (10.0 * np.mean(log_p_beta_all - pred_beta_all, axis=1)).astype(np.float32)
 
     # Cohort median log-log spectrum & FOOOF aperiodic baseline for visualization
     med_psd_disp = np.median(pxx[:, disp_mask], axis=0)
@@ -1147,8 +1198,8 @@ def compute_pac_comodulogram(
         bw = 0.5 if float(pf) <= 4.0 else 0.75
         lo = max(0.5, float(pf) - bw)
         hi = min(nyq - 1.0, float(pf) + bw)
-        b_p, a_p = butter(4, [lo / nyq, hi / nyq], btype="band", analog=False)
-        filt_p = filtfilt(b_p, a_p, sigs, axis=1)
+        sos_p = butter(4, [lo / nyq, hi / nyq], btype="band", output="sos")
+        filt_p = sosfiltfilt(sos_p, sigs, axis=1)
         ph = np.angle(hilbert(filt_p, axis=1)).ravel()
         phase_pools.append(ph)
 
@@ -1160,8 +1211,8 @@ def compute_pac_comodulogram(
         if hi <= lo + 0.5:
             amp_pools.append(np.zeros_like(phase_pools[0]))
             continue
-        b_a, a_a = butter(4, [lo / nyq, hi / nyq], btype="band", analog=False)
-        filt_a = filtfilt(b_a, a_a, sigs, axis=1)
+        sos_a = butter(4, [lo / nyq, hi / nyq], btype="band", output="sos")
+        filt_a = sosfiltfilt(sos_a, sigs, axis=1)
         am = np.abs(hilbert(filt_a, axis=1)).ravel()
         amp_pools.append(am)
 
@@ -1178,8 +1229,7 @@ def compute_pac_comodulogram(
         q_unif = 1.0 / float(n_bins)
 
         for ai, am_pool in enumerate(amp_pools):
-            def _fast_mi(a_vec: np.ndarray) -> float:
-                sums = np.bincount(bin_idx, weights=a_vec, minlength=n_bins).astype(np.float64)
+            def _mi_from_sums(sums: np.ndarray) -> float:
                 amp_ph = np.where(counts > 0, sums / denom_c, 0.0)
                 tot = float(np.sum(amp_ph))
                 if tot <= 1e-12:
@@ -1189,10 +1239,17 @@ def compute_pac_comodulogram(
                 kl = float(np.sum(p[nz] * np.log(p[nz] / q_unif)))
                 return float(max(0.0, kl / log_nb))
 
-            obs_mi = _fast_mi(am_pool)
+            obs_sums = np.bincount(bin_idx, weights=am_pool, minlength=n_bins).astype(np.float64)
+            obs_mi = _mi_from_sums(obs_sums)
             mi_mat[pi, ai] = np.float32(obs_mi)
             if can_surr:
-                s_vals = np.array([_fast_mi(np.roll(am_pool, int(sh))) for sh in shifts], dtype=np.float64)
+                # Zero-copy two-slice bincount matching np.roll(am_pool, sh) identically without copying arrays
+                s_vals = np.empty(len(shifts), dtype=np.float64)
+                for s_i, sh_raw in enumerate(shifts):
+                    sh = int(sh_raw)
+                    s1 = np.bincount(bin_idx[:sh], weights=am_pool[t_len - sh :], minlength=n_bins).astype(np.float64)
+                    s2 = np.bincount(bin_idx[sh:], weights=am_pool[: t_len - sh], minlength=n_bins).astype(np.float64)
+                    s_vals[s_i] = _mi_from_sums(s1 + s2)
                 z_mat[pi, ai] = np.float32((obs_mi - float(np.mean(s_vals))) / (float(np.std(s_vals)) + 1e-8))
 
     return {
@@ -1201,6 +1258,21 @@ def compute_pac_comodulogram(
         "pac_comodulogram_mi": mi_mat,
         "pac_comodulogram_z": z_mat,
     }
+
+
+def _compute_delta_wpli_chunk(
+    waves_chunk: np.ndarray,
+    sos_delta: np.ndarray,
+    tri_r: np.ndarray,
+    tri_c: np.ndarray,
+) -> np.ndarray:
+    """Batched zero-phase SOS delta bandpass + analytic wPLI across `(M, C, T)` waveforms."""
+    delta_chs = sosfiltfilt(sos_delta, waves_chunk.astype(np.float64, copy=False), axis=2)
+    analytic = hilbert(delta_chs, axis=2)
+    im_cross = np.imag(analytic[:, tri_r, :] * np.conj(analytic[:, tri_c, :]))
+    num = np.abs(np.mean(im_cross, axis=2))
+    den = np.mean(np.abs(im_cross), axis=2) + 1e-12
+    return np.clip(num / den, 0.0, 1.0).astype(np.float32)
 
 
 def compute_delta_wpli_nmf(
@@ -1212,7 +1284,7 @@ def compute_delta_wpli_nmf(
 ) -> dict[str, Any]:
     """
     Compute 171 upper-triangular delta-band (1-4 Hz) weighted Phase Lag Index (wPLI) pairs
-    per burst and factorize via NMF with convergence checking and dynamic archetype names.
+    per burst via batched SOS filtering and factorize via NMF with convergence checking.
     """
     n_bursts, n_ch, _ = aligned_waves.shape
     tri_r, tri_c = np.triu_indices(n_ch, k=1)
@@ -1228,74 +1300,29 @@ def compute_delta_wpli_nmf(
         }
 
     nyq = float(fs) / 2.0
-    b, a = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", analog=False)
+    sos_delta = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", output="sos")
 
     wpli_matrix = np.zeros((n_bursts, n_pairs), dtype=np.float32)
-    for i in range(n_bursts):
+    chunk_sz = 128
+    for c0 in range(0, n_bursts, chunk_sz):
+        c1 = min(c0 + chunk_sz, n_bursts)
         try:
-            delta_chs = filtfilt(b, a, aligned_waves[i].astype(np.float64), axis=1)
-            analytic = hilbert(delta_chs, axis=1)
-            # Vectorized cross-spectrum imaginary part across upper-triangle pairs
-            im_cross = np.imag(analytic[tri_r] * np.conj(analytic[tri_c]))
-            num = np.abs(np.mean(im_cross, axis=1))
-            den = np.mean(np.abs(im_cross), axis=1) + 1e-12
-            wpli_matrix[i] = np.clip(num / den, 0.0, 1.0).astype(np.float32)
+            wpli_matrix[c0:c1] = _compute_delta_wpli_chunk(aligned_waves[c0:c1], sos_delta, tri_r, tri_c)
         except Exception:
-            pass
+            for i in range(c0, c1):
+                try:
+                    wpli_matrix[i] = _compute_delta_wpli_chunk(aligned_waves[i : i + 1], sos_delta, tri_r, tri_c)[0]
+                except Exception:
+                    pass
 
-    n_arch = min(int(n_components), n_bursts - 1, n_pairs)
-    converged = False
-    archetype_names: list[str] = []
-
-    try:
-        nmf = NMF(
-            n_components=n_arch,
-            init="nndsvda",
-            random_state=seed,
-            max_iter=1000,
-        )
-        scores = nmf.fit_transform(wpli_matrix).astype(np.float32)
-        components = nmf.components_.astype(np.float32)
-        converged = bool(nmf.n_iter_ < nmf.max_iter)
-
-        if not converged:
-            logger.warning(
-                "Delta wPLI NMF reached max_iter=%d without full convergence; retrying with max_iter=2000.",
-                nmf.max_iter,
-            )
-            nmf_retry = NMF(
-                n_components=n_arch,
-                init="nndsvda",
-                random_state=seed,
-                max_iter=2000,
-            )
-            scores = nmf_retry.fit_transform(wpli_matrix).astype(np.float32)
-            components = nmf_retry.components_.astype(np.float32)
-            converged = bool(nmf_retry.n_iter_ < nmf_retry.max_iter)
-
-        for k in range(n_arch):
-            dom_pair = int(np.argmax(components[k]))
-            ch_i = channel_names[int(tri_r[dom_pair])]
-            ch_j = channel_names[int(tri_c[dom_pair])]
-            archetype_names.append(f"{ch_i}-{ch_j} Delta wPLI (A{k + 1})")
-    except Exception as exc:
-        logger.warning("Delta wPLI NMF failed (%s); falling back to non-negative PCA.", exc)
-        pca = PCA(n_components=n_arch, random_state=seed)
-        scores = np.maximum(pca.fit_transform(wpli_matrix), 0.0).astype(np.float32)
-        components = np.maximum(pca.components_, 0.0).astype(np.float32)
-        for k in range(n_arch):
-            dom_pair = int(np.argmax(components[k]))
-            ch_i = channel_names[int(tri_r[dom_pair])]
-            ch_j = channel_names[int(tri_c[dom_pair])]
-            archetype_names.append(f"{ch_i}-{ch_j} Delta PCA (A{k + 1})")
-
-    return {
-        "scores": scores,
-        "components": components,
-        "pair_indices": (tri_r, tri_c),
-        "archetype_names": archetype_names,
-        "converged": converged,
-    }
+    return _fit_delta_wpli_nmf_from_matrix(
+        wpli_matrix,
+        tri_r=tri_r,
+        tri_c=tri_c,
+        n_components=n_components,
+        channel_names=channel_names,
+        seed=seed,
+    )
 
 
 def _compute_preburst_vigilance_batch(
@@ -1318,7 +1345,8 @@ def _compute_preburst_vigilance_batch(
         return np.zeros(n_b, dtype=np.float32)
     seg = waves[:, :, s0:s1].astype(np.float64, copy=False)
     seg = seg - np.mean(seg, axis=2, keepdims=True)
-    spec = np.abs(np.fft.rfft(seg, axis=2)) ** 2
+    hann_v = np.hanning(seg.shape[2])
+    spec = np.abs(np.fft.rfft(seg * hann_v[None, None, :], axis=2)) ** 2
     freqs = np.fft.rfftfreq(seg.shape[2], d=1.0 / float(fs))
     delta_m = (freqs >= 0.5) & (freqs < 4.0)
     vig_m = (freqs >= 4.0) & (freqs <= 13.0)
@@ -1372,30 +1400,34 @@ def _fit_delta_wpli_nmf_from_matrix(
     converged = False
     archetype_names: list[str] = []
     try:
-        nmf = NMF(
-            n_components=n_arch,
-            init="nndsvda",
-            random_state=seed,
-            max_iter=1000,
-        )
-        scores = nmf.fit_transform(wpli_matrix).astype(np.float32)
-        components = nmf.components_.astype(np.float32)
-        converged = bool(nmf.n_iter_ < nmf.max_iter)
-
-        if not converged:
-            logger.warning(
-                "Delta wPLI NMF reached max_iter=%d without full convergence; retrying with max_iter=2000.",
-                nmf.max_iter,
-            )
-            nmf_retry = NMF(
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=ConvergenceWarning)
+            nmf = NMF(
                 n_components=n_arch,
                 init="nndsvda",
                 random_state=seed,
-                max_iter=2000,
+                tol=1e-3,
+                max_iter=1000,
             )
-            scores = nmf_retry.fit_transform(wpli_matrix).astype(np.float32)
-            components = nmf_retry.components_.astype(np.float32)
-            converged = bool(nmf_retry.n_iter_ < nmf_retry.max_iter)
+            scores = nmf.fit_transform(wpli_matrix).astype(np.float32)
+            components = nmf.components_.astype(np.float32)
+            converged = bool(nmf.n_iter_ < nmf.max_iter)
+
+            if not converged:
+                logger.info(
+                    "Delta wPLI NMF reached max_iter=%d; retrying with max_iter=2000.",
+                    nmf.max_iter,
+                )
+                nmf_retry = NMF(
+                    n_components=n_arch,
+                    init="nndsvda",
+                    random_state=seed,
+                    tol=1e-3,
+                    max_iter=2000,
+                )
+                scores = nmf_retry.fit_transform(wpli_matrix).astype(np.float32)
+                components = nmf_retry.components_.astype(np.float32)
+                converged = bool(nmf_retry.n_iter_ < nmf_retry.max_iter)
 
         for k in range(n_arch):
             dom_pair = int(np.argmax(components[k]))
@@ -1498,6 +1530,19 @@ def compute_cross_patient_features(
         beta_excess_db = aperiodic_res["beta_excess_db"]
         comod_res = compute_pac_comodulogram(cz_only_aligned, fs=fs, seed=seed)
 
+        # 4. Anti-aliased Numba Sample Entropy & Pre-Burst Vigilance
+        sample_entropies = compute_sample_entropy_numba(cz_only_aligned)
+        preburst_vigilance = _compute_preburst_vigilance_batch(aligned, fs=fs)
+
+        # 5. 171-pair Delta wPLI + NMF (persisted alongside canonical grammar so Tab 6 matches CSV A1-A4 4/4)
+        wpli_res = compute_delta_wpli_nmf(
+            aligned,
+            fs=fs,
+            n_components=4,
+            channel_names=cfg.standard_10_20,
+            seed=seed,
+        )
+
         if export_grammar:
             np.savez_compressed(
                 grammar_out_path,
@@ -1512,20 +1557,9 @@ def compute_cross_patient_features(
                 psd_median_db=aperiodic_res["psd_median_db"],
                 psd_aperiodic_db=aperiodic_res["psd_aperiodic_db"],
                 psd_aperiodic_exponent=aperiodic_res["psd_aperiodic_exponent"],
+                delta_wpli_archetypes=np.asarray(wpli_res["archetype_names"], dtype="<U64"),
+                delta_wpli_components=np.asarray(wpli_res["components"], dtype=np.float32),
             )
-
-        # 4. Anti-aliased Numba Sample Entropy & Pre-Burst Vigilance
-        sample_entropies = compute_sample_entropy_numba(cz_only_aligned)
-        preburst_vigilance = _compute_preburst_vigilance_batch(aligned, fs=fs)
-
-        # 5. 171-pair Delta wPLI + NMF
-        wpli_res = compute_delta_wpli_nmf(
-            aligned,
-            fs=fs,
-            n_components=4,
-            channel_names=cfg.standard_10_20,
-            seed=seed,
-        )
     else:
         # Memory-bounded two-pass chunked streaming engine for large cohorts (>4,000 bursts)
         logger.info(
@@ -1617,34 +1651,18 @@ def compute_cross_patient_features(
         explained_var = (pca_wave.explained_variance_ratio_[:4] * 100.0).astype(np.float32)
         del sample_waves, sample_flat
 
-        if export_grammar:
-            np.savez_compressed(
-                grammar_out_path,
-                canonical_template=canonical_template,
-                eigenbursts=pca_wave.components_.astype(np.float32),
-                explained_variance=explained_var,
-                pac_phase_freqs=comod_res["pac_phase_freqs"],
-                pac_amp_freqs=comod_res["pac_amp_freqs"],
-                pac_comodulogram_mi=comod_res["pac_comodulogram_mi"],
-                pac_comodulogram_z=comod_res["pac_comodulogram_z"],
-                psd_freqs=aperiodic_res["psd_freqs"],
-                psd_median_db=aperiodic_res["psd_median_db"],
-                psd_aperiodic_db=aperiodic_res["psd_aperiodic_db"],
-                psd_aperiodic_exponent=aperiodic_res["psd_aperiodic_exponent"],
-            )
-
         # Pass 2: chunked transform for Template Similarity, Eigenburst PCs, Vigilance, and Delta wPLI
         tri_r, tri_c = np.triu_indices(n_ch, k=1)
         n_pairs = len(tri_r)
         nyq = float(fs) / 2.0
-        b_d, a_d = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", analog=False)
+        sos_delta = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", output="sos")
 
         template_similarities = np.zeros(n_bursts, dtype=np.float32)
         eigenburst_scores = np.zeros((n_bursts, n_pcs), dtype=np.float32)
         preburst_vigilance = np.zeros(n_bursts, dtype=np.float32)
         wpli_matrix = np.zeros((n_bursts, n_pairs), dtype=np.float32)
 
-        chunk_sz = 512
+        chunk_sz = 256
         for c_start in range(0, n_bursts, chunk_sz):
             c_end = min(c_start + chunk_sz, n_bursts)
             m_len = c_end - c_start
@@ -1663,16 +1681,16 @@ def compute_cross_patient_features(
             eigenburst_scores[c_start:c_end] = pca_wave.transform(normed_c).astype(np.float32)
             del normed_c
 
-            for j in range(m_len):
-                try:
-                    delta_chs = filtfilt(b_d, a_d, chunk_waves[j].astype(np.float64), axis=1)
-                    analytic = hilbert(delta_chs, axis=1)
-                    im_cross = np.imag(analytic[tri_r] * np.conj(analytic[tri_c]))
-                    num = np.abs(np.mean(im_cross, axis=1))
-                    den = np.mean(np.abs(im_cross), axis=1) + 1e-12
-                    wpli_matrix[c_start + j] = np.clip(num / den, 0.0, 1.0).astype(np.float32)
-                except Exception:
-                    pass
+            try:
+                wpli_matrix[c_start:c_end] = _compute_delta_wpli_chunk(chunk_waves, sos_delta, tri_r, tri_c)
+            except Exception:
+                for j in range(m_len):
+                    try:
+                        wpli_matrix[c_start + j] = _compute_delta_wpli_chunk(
+                            chunk_waves[j : j + 1], sos_delta, tri_r, tri_c
+                        )[0]
+                    except Exception:
+                        pass
             del chunk_waves
 
         wpli_res = _fit_delta_wpli_nmf_from_matrix(
@@ -1684,6 +1702,24 @@ def compute_cross_patient_features(
             seed=seed,
         )
         del wpli_matrix
+
+        if export_grammar:
+            np.savez_compressed(
+                grammar_out_path,
+                canonical_template=canonical_template,
+                eigenbursts=pca_wave.components_.astype(np.float32),
+                explained_variance=explained_var,
+                pac_phase_freqs=comod_res["pac_phase_freqs"],
+                pac_amp_freqs=comod_res["pac_amp_freqs"],
+                pac_comodulogram_mi=comod_res["pac_comodulogram_mi"],
+                pac_comodulogram_z=comod_res["pac_comodulogram_z"],
+                psd_freqs=aperiodic_res["psd_freqs"],
+                psd_median_db=aperiodic_res["psd_median_db"],
+                psd_aperiodic_db=aperiodic_res["psd_aperiodic_db"],
+                psd_aperiodic_exponent=aperiodic_res["psd_aperiodic_exponent"],
+                delta_wpli_archetypes=np.asarray(wpli_res["archetype_names"], dtype="<U64"),
+                delta_wpli_components=np.asarray(wpli_res["components"], dtype=np.float32),
+            )
 
     cross_data: dict[str, Any] = {
         "Burst_ID": valid_ids,

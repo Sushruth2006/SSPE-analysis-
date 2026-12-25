@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, filtfilt
+from scipy.signal import butter, sosfiltfilt
 
 from sspe_core.config import STANDARD_10_20
 
@@ -79,14 +79,14 @@ def _pink_eeg_background(
 
 
 def _bandpass(sig: np.ndarray, fs: int, lo: float, hi: float, order: int = 4) -> np.ndarray:
-    """Zero-phase Butterworth bandpass filter along the last axis."""
+    """Zero-phase SOS Butterworth bandpass filter along the last axis (stable across high fs)."""
     nyq = 0.5 * float(fs)
     lo_n = max(lo / nyq, 1e-4)
     hi_n = min(hi / nyq, 0.98)
     if lo_n >= hi_n or sig.shape[-1] < 24:
         return sig
-    b, a = butter(order, [lo_n, hi_n], btype="band")
-    return filtfilt(b, a, sig, axis=-1)
+    sos = butter(order, [lo_n, hi_n], btype="band", output="sos")
+    return sosfiltfilt(sos, sig, axis=-1)
 
 
 def _add_waveform(

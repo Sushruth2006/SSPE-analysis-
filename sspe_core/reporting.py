@@ -20,8 +20,16 @@ _GAUGE_SPECS: tuple[tuple[str, tuple[str, ...], str, str, bool], ...] = (
     ("PI", ("Periodicity_Index_PI",), "Periodicity Index", "", False),
     ("SR", ("Suppression_Ratio_SR",), "Suppression Ratio", "%", True),
     ("PLV", ("CWT_Delta_PLV",), "Delta Phase-Locking (PLV)", "", False),
-    ("PAC", ("Tort_PAC_MI", "PAC_Modulation_Index"), "Tort PAC Modulation Index", "", False),
+    ("PAC", ("PAC_Patient_Pooled_MI", "Tort_PAC_MI", "PAC_Modulation_Index"), "Tort PAC Modulation Index", "", False),
     ("SampEn", ("Sample_Entropy_Cz",), "Sample Entropy (Cz)", "", True),
+)
+
+_OPTIONAL_1F_GAUGE: tuple[str, tuple[str, ...], str, str, bool] = (
+    "1/f χ",
+    ("Aperiodic_1f_Exponent",),
+    "Aperiodic 1/f Exponent",
+    "",
+    False,
 )
 
 
@@ -87,6 +95,16 @@ _DIFFERENTIAL_META: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
 def _resolve_differential_summary(
     pat_df: pd.DataFrame,
     differential_result: Mapping[str, Any] | None = None,
@@ -112,33 +130,65 @@ def _resolve_differential_summary(
         if not pat_df.empty and "Recording_Stereotypy_R" in pat_df.columns:
             r_vals = pd.to_numeric(pat_df["Recording_Stereotypy_R"], errors="coerce").dropna()
             if not r_vals.empty:
-                res["recording_stereotypy_r"] = float(r_vals.median())
+                r_med = float(r_vals.median())
+                res["recording_stereotypy_r"] = r_med
+                # Keep composite sspe_score consistent when stereotypy was restored from CSV
+                mean_p = _finite_float(res.get("mean_p_sspe")) or (_safe_mean(pat_df, ("P_SSPE", "AI_Confidence")) or 0.0)
+                macro_m = _finite_float(res.get("macro_periodicity_median")) or 0.0
+                fast_m = _finite_float(res.get("fast_rhythmicity_median")) or 0.0
+                res["sspe_score"] = float(0.45 * mean_p + 0.35 * max(r_med, 0.0) + 0.20 * macro_m - 0.30 * fast_m)
 
-    p_sspe = res.get("p_sspe")
-    if p_sspe is None:
-        p_sspe = _safe_mean(pat_df, ("P_SSPE", "AI_Confidence"))
-    if p_sspe is None:
-        p_sspe = float(res.get("mean_p_sspe", res.get("window_mean_p_sspe", 0.0)))
+    verdict_now = str(res.get("verdict", "NORMAL_OR_NONSPECIFIC"))
+    n_cand = int(res.get("n_candidates", len(pat_df)))
+    use_window_wide = (
+        (n_cand == 0 or pat_df.empty or verdict_now not in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE"))
+        and any(_finite_float(res.get(k)) is not None for k in (
+            "window_mean_p_sspe", "window_mean_p_non_sspe", "window_mean_p_artifact", "window_mean_p_background"
+        ))
+    )
 
-    p_non = res.get("p_non_sspe")
-    if p_non is None:
-        p_non = _safe_mean(pat_df, ("P_NonSSPE_Neuro", "P_NonSSPE"))
-    if p_non is None:
-        p_non = float(res.get("mean_p_non_sspe", res.get("window_mean_p_non_sspe", 0.0)))
+    if use_window_wide:
+        p_sspe = _finite_float(res.get("window_mean_p_sspe"))
+        p_non = _finite_float(res.get("window_mean_p_non_sspe"))
+        p_art = _finite_float(res.get("window_mean_p_artifact"))
+        p_bg = _finite_float(res.get("window_mean_p_background"))
+    else:
+        p_sspe = _finite_float(res.get("p_sspe"))
+        if p_sspe is None:
+            p_sspe = _safe_mean(pat_df, ("P_SSPE", "AI_Confidence"))
+        if p_sspe is None:
+            p_sspe = _finite_float(res.get("mean_p_sspe")) if n_cand > 0 else None
+        if p_sspe is None:
+            p_sspe = _finite_float(res.get("window_mean_p_sspe"))
 
-    p_art = res.get("p_artifact")
-    if p_art is None:
-        p_art = _safe_mean(pat_df, ("P_Artifact",))
-    if p_art is None:
-        p_art = float(res.get("mean_p_artifact", res.get("window_mean_p_artifact", 0.0)))
+        p_non = _finite_float(res.get("p_non_sspe"))
+        if p_non is None:
+            p_non = _safe_mean(pat_df, ("P_NonSSPE_Neuro", "P_NonSSPE"))
+        if p_non is None:
+            p_non = _finite_float(res.get("mean_p_non_sspe")) if n_cand > 0 else None
+        if p_non is None:
+            p_non = _finite_float(res.get("window_mean_p_non_sspe"))
 
-    p_bg = res.get("p_background")
-    if p_bg is None:
-        p_bg = _safe_mean(pat_df, ("P_Background",))
-    if p_bg is None:
-        p_bg = float(res.get("window_mean_p_background", max(0.0, 1.0 - float(p_sspe) - float(p_non) - float(p_art))))
+        p_art = _finite_float(res.get("p_artifact"))
+        if p_art is None:
+            p_art = _safe_mean(pat_df, ("P_Artifact",))
+        if p_art is None:
+            p_art = _finite_float(res.get("mean_p_artifact")) if n_cand > 0 else None
+        if p_art is None:
+            p_art = _finite_float(res.get("window_mean_p_artifact"))
 
-    probs = np.clip(np.array([float(p_sspe), float(p_non), float(p_art), float(p_bg)], dtype=np.float64), 0.0, 1.0)
+        p_bg = _finite_float(res.get("p_background"))
+        if p_bg is None:
+            p_bg = _safe_mean(pat_df, ("P_Background",))
+        if p_bg is None:
+            p_bg = _finite_float(res.get("window_mean_p_background"))
+
+    p_sspe = 0.0 if p_sspe is None else p_sspe
+    p_non = 0.0 if p_non is None else p_non
+    p_art = 0.0 if p_art is None else p_art
+    p_bg = max(0.0, 1.0 - p_sspe - p_non - p_art) if p_bg is None else p_bg
+
+    probs = np.clip(np.array([p_sspe, p_non, p_art, p_bg], dtype=np.float64), 0.0, 1.0)
     tot = float(np.sum(probs))
     if tot > 1e-9:
         probs = probs / tot
@@ -245,7 +295,19 @@ def _compute_cohort_patient_df(cohort_df: pd.DataFrame | None) -> pd.DataFrame |
     return cohort_df
 
 
-def _build_default_staging(patient_df: pd.DataFrame) -> dict[str, Any]:
+def _build_default_staging(
+    patient_df: pd.DataFrame,
+    verdict: str | None = None,
+) -> dict[str, Any]:
+    if patient_df.empty or (verdict is not None and verdict not in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE")):
+        return {
+            "stage": "Not Applicable (Non-SSPE / No Confirmed Bursts)",
+            "stage_code": "N/A",
+            "rule_scores": {s: 0.0 for s in JABBOUR_STAGES},
+            "normalized_weights": {s: 0.0 for s in JABBOUR_STAGES},
+            "hmm_stage": "Not Applicable",
+            "morphology_cluster": "Not Applicable",
+        }
     amp = _safe_median(patient_df, ("Peak_to_Peak_uV",)) or 0.0
     pi = _safe_median(patient_df, ("Periodicity_Index_PI",)) or 0.0
     sr = _safe_median(patient_df, ("Suppression_Ratio_SR",)) or 0.0
@@ -289,13 +351,23 @@ def generate_clinical_report_html(
     """
     Generate a self-contained, neurologist-grade HTML clinical report with `@media print`
     Save-as-PDF styling, 4-class differential verdict, Jabbour + HMM staging breakdown,
-    anti-pseudoreplication cohort percentile gauges (`IBI`, `PI`, `SR`, `PLV`, `PAC`, `SampEn`),
+    anti-pseudoreplication cohort percentile gauges (`IBI`, `PI`, `SR`, `PLV`, `PAC`, `1/f χ`),
     PAZ review summary, embedded Plotly/SVG figures, and model provenance footer.
     """
     pat_df = patient_df if patient_df is not None else pd.DataFrame()
     cohort_pat_df = _compute_cohort_patient_df(cohort_df)
-    stage_info = dict(staging_result) if staging_result is not None else _build_default_staging(pat_df)
     diff_info = _resolve_differential_summary(pat_df, differential_result=differential_result)
+    verdict_resolved = str(diff_info.get("verdict", "NORMAL_OR_NONSPECIFIC"))
+    is_sspe_applicable = (not pat_df.empty) and (
+        verdict_resolved in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE")
+        or (differential_result is None and "Recording_Differential_Verdict" not in pat_df.columns)
+    )
+    if staging_result is not None and is_sspe_applicable:
+        stage_info = dict(staging_result)
+    elif staging_result is not None and str(staging_result.get("stage_code", "")) == "N/A":
+        stage_info = dict(staging_result)
+    else:
+        stage_info = _build_default_staging(pat_df, verdict=verdict_resolved if not is_sspe_applicable else None)
 
     visit = dict(visit_meta) if visit_meta is not None else {}
     model_info = dict(model_meta) if model_meta is not None else {}
@@ -357,10 +429,13 @@ def generate_clinical_report_html(
             "</div>"
         )
 
-    # Cohort Percentile Gauges
+    # Cohort Percentile Gauges (core 6 + optional FOOOF 1/f exponent when present)
     gauge_cards_html: list[str] = []
     cohort_n = int(len(cohort_pat_df)) if cohort_pat_df is not None else 0
-    for short_key, col_candidates, full_label, unit, higher_worse in _GAUGE_SPECS:
+    active_gauges = list(_GAUGE_SPECS)
+    if _safe_median(pat_df, _OPTIONAL_1F_GAUGE[1]) is not None:
+        active_gauges.append(_OPTIONAL_1F_GAUGE)
+    for short_key, col_candidates, full_label, unit, higher_worse in active_gauges:
         pat_val = _safe_median(pat_df, col_candidates)
         col_name = _resolve_col(cohort_pat_df, col_candidates)
         pct_val: float | None = None
@@ -468,7 +543,7 @@ def generate_clinical_report_html(
         model_info.get("generated_at")
         or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     )
-    model_name = str(model_info.get("model_name", "RadermeckerTransformer (FiLM-Conformer)"))
+    model_name = str(model_info.get("model_name", "RadermeckerTransformer (Multi-Scale CNN + FiLM-Gated Transformer)"))
     model_version = str(model_info.get("version", "sspe_core v3.0"))
     ckpt_hash = str(model_info.get("checkpoint_hash", "N/A"))
     device_str = str(model_info.get("device", "CPU/OpenVINO"))

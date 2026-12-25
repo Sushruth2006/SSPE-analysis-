@@ -21,9 +21,10 @@ from sspe_core.autolabel import (
     evaluate_detection_against_human,
     resolve_autolabel_torch_device,
 )
-from sspe_core.checkpoint import load_checkpoint
+from sspe_core.checkpoint import build_signal_config_from_meta, load_checkpoint
 from sspe_core.config import InferenceConfig, SignalConfig
 from sspe_core.mimic_benchmarks import build_mimic_suite
+from sspe_core.preprocessing import preprocess_mimic_array
 from sspe_core.runtime import InferenceEngine
 from sspe_core.utils import (
     configure_logging,
@@ -304,12 +305,13 @@ def run_validate_benchmarks(
                 }
             )
 
-    # Synthetic mimic suite (strictly split="test")
+    # Synthetic mimic suite (strictly split="test") conditioned with identical EDF filter/notch/montage
     suite = build_mimic_suite(split="test", fs=sig_cfg.fs, seed_offset=1000)
-    for name, (data_uv, _events_df) in suite.items():
+    for name, (raw_mimic_uv, _events_df) in suite.items():
+        data_uv, emg_rms = preprocess_mimic_array(raw_mimic_uv, cfg=sig_cfg)
         df, summary = autolabel_array(
             data_uv=data_uv,
-            meta={"patient_id": name, "duration_sec": data_uv.shape[1] / float(sig_cfg.fs), "emg_hf_rms_uv": None},
+            meta={"patient_id": name, "duration_sec": data_uv.shape[1] / float(sig_cfg.fs), "emg_hf_rms_uv": emg_rms},
             sig_cfg=sig_cfg,
             cfg=cfg,
             prefer_human=False,
@@ -367,8 +369,8 @@ def _read_existing_tsv_record(edf_path: str, out_tsv: str, pat_id: str, prefer_h
 def run_generate_corpus(
     data_dir: str = "data/train",
     out_dir: str = "auto_labels",
-    split_manifest_path: str = "splits/patient_split_manifest.json",
-    autolabel_manifest_path: str = "splits/autolabel_manifest.json",
+    split_manifest_path: str = "splits/patient_split_manifest_v4.json",
+    autolabel_manifest_path: str = "splits/autolabel_manifest_v4.json",
     n_unlabeled: int = 80,
     n_extra_test_unlabeled: int = 10,
     label_all: bool = False,
@@ -382,8 +384,8 @@ def run_generate_corpus(
     logger: Any = None,
 ) -> dict[str, Any]:
     """
-    Generate `auto_labels/` BIDS TSVs across EDF recordings while strictly keeping held-out
-    test patients out of `autolabel_train_patients` in `splits/autolabel_manifest.json`.
+    Generate `auto_labels_v4/` BIDS TSVs across EDF recordings while strictly keeping held-out
+    test patients (and any `excluded_header_siblings`) out of `autolabel_train_patients`.
     """
     if not os.path.exists(split_manifest_path):
         raise FileNotFoundError(f"Missing split manifest '{split_manifest_path}'.")
@@ -392,6 +394,7 @@ def run_generate_corpus(
 
     human_train_patients = set(split_manifest.get("train_patients", []))
     human_test_patients = set(split_manifest.get("test_patients", []))
+    excluded_siblings = set(split_manifest.get("excluded_header_siblings", []))
 
     all_edfs = deduplicate_edf_paths(data_dir)
     human_train_tasks: list[tuple[str, str, bool, str | None, str]] = []
@@ -406,6 +409,8 @@ def run_generate_corpus(
         stem = os.path.splitext(edf_path)[0]
         human_tsv = f"{stem}_events.tsv"
         out_tsv = os.path.join(out_dir, f"{os.path.basename(stem)}_events.tsv")
+        if pat_id in excluded_siblings:
+            continue
         if pat_id in human_test_patients:
             if include_test:
                 heldout_test_tasks.append((edf_path, out_tsv, False, None, device))
@@ -416,8 +421,10 @@ def run_generate_corpus(
         else:
             try:
                 raw = mne.io.read_raw_edf(edf_path, preload=False, verbose="ERROR")
-                n_ann = len(raw.annotations)
-                del raw
+                try:
+                    n_ann = len(raw.annotations)
+                finally:
+                    raw.close()
             except Exception:
                 n_ann = 0
             unlabeled_pool.append((edf_path, pat_id, n_ann))
@@ -526,8 +533,9 @@ def run_generate_corpus(
         "human_train_patients": sorted(human_train_patients),
         "autolabel_train_patients": autolabel_train_patients,
         "test_patients_human": sorted(human_test_patients),
+        "excluded_header_siblings": sorted(excluded_siblings),
         "test_patients_unlabeled_extra": extra_test_pats,
-        "test_patients_all": sorted(human_test_patients | extra_test_set),
+        "test_patients_all": sorted(human_test_patients | excluded_siblings | extra_test_set),
         "n_generated_tsvs": len(generated),
         "n_train_tsvs": len(train_records),
         "n_skipped_files": len(skipped_files),
@@ -556,9 +564,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Neurophysiology-first 4-stage SSPE Auto-Labeller CLI (GPU/OpenVINO accelerated)."
     )
     parser.add_argument("--data-dir", type=str, default="data/train")
-    parser.add_argument("--out-dir", type=str, default="auto_labels")
-    parser.add_argument("--manifest", type=str, default="splits/patient_split_manifest.json")
-    parser.add_argument("--autolabel-manifest", type=str, default="splits/autolabel_manifest.json")
+    parser.add_argument("--out-dir", type=str, default="auto_labels_v4")
+    parser.add_argument("--manifest", type=str, default="splits/patient_split_manifest_v4.json")
+    parser.add_argument("--autolabel-manifest", type=str, default="splits/autolabel_manifest_v4.json")
     parser.add_argument("--benchmark-manifest", type=str, default="data/benchmarks/benchmark_manifest.json")
     parser.add_argument("--validate-against-human", action="store_true")
     parser.add_argument("--validate-benchmarks", action="store_true")

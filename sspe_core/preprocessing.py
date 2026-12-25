@@ -19,7 +19,11 @@ from scipy.signal import butter, sosfiltfilt
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedShuffleSplit, train_test_split
 
 from sspe_core.config import SignalConfig
-from sspe_core.utils import deduplicate_edf_paths, extract_visit_metadata
+from sspe_core.utils import (
+    compute_deidentified_subject_hash,
+    deduplicate_edf_paths,
+    extract_visit_metadata,
+)
 
 
 logger = logging.getLogger("sspe_core.preprocessing")
@@ -102,8 +106,6 @@ _ARTIFACT_SUBSTRINGS: tuple[str, ...] = (
     "BAD_ACQ_SKIP",
     "FLATLINE_SKIP",
     "MUSCLE",
-    "EMG",
-    "EOG",
 )
 
 _NON_SSPE_EXACT: frozenset[str] = frozenset(
@@ -243,26 +245,40 @@ def load_and_preprocess_edf(
     try:
         visit_meta = extract_visit_metadata(edf_path, raw=raw)
 
+        # Select first matching canonical channel per 10-20 target BEFORE renaming
+        # so alias collisions (e.g., recording containing both 'T7' and 'T3') never crash rename_channels.
+        selected_orig: list[str] = []
         rename_mapping: dict[str, str] = {}
         mapped_targets: set[str] = set()
         for ch in raw.ch_names:
             clean = clean_channel_name(ch)
             if clean in cfg.standard_10_20 and clean not in mapped_targets:
-                rename_mapping[ch] = clean
+                selected_orig.append(ch)
+                if ch != clean:
+                    rename_mapping[ch] = clean
                 mapped_targets.add(clean)
 
-        if rename_mapping:
-            raw.rename_channels(rename_mapping)
-
-        missing = [ch for ch in cfg.standard_10_20 if ch not in raw.ch_names]
+        missing = [ch for ch in cfg.standard_10_20 if ch not in mapped_targets]
         if missing:
             raise ValueError(
                 f"EDF '{os.path.basename(edf_path)}' missing required 10-20 channels: {missing}"
             )
 
         ordered_channels = list(cfg.standard_10_20)
-        raw.pick(ordered_channels)
+        raw.pick(selected_orig)
+        if rename_mapping:
+            raw.rename_channels(rename_mapping)
         raw.reorder_channels(ordered_channels)
+
+        # Sanitize any non-finite samples BEFORE FFT filtering so NaNs cannot corrupt all 19 channels
+        raw_pre_data = raw.get_data()
+        pre_nonfinite_chs: set[str] = set()
+        if not np.all(np.isfinite(raw_pre_data)):
+            for idx, ch_name in enumerate(ordered_channels):
+                if not np.all(np.isfinite(raw_pre_data[idx])):
+                    pre_nonfinite_chs.add(ch_name)
+            raw._data = np.nan_to_num(raw_pre_data, nan=0.0, posinf=0.0, neginf=0.0)
+        del raw_pre_data
 
         orig_sfreq = float(raw.info["sfreq"])
         nyquist = orig_sfreq / 2.0
@@ -321,7 +337,7 @@ def load_and_preprocess_edf(
             ptp_val = float(np.nanmax(sig) - np.nanmin(sig)) if finite_ok and sig.size > 0 else 0.0
 
             reason = None
-            if not finite_ok:
+            if (not finite_ok) or (ch_name in pre_nonfinite_chs):
                 reason = "non_finite"
             elif max_abs > cfg.broken_channel_uv:
                 reason = "over_voltage"
@@ -341,14 +357,17 @@ def load_and_preprocess_edf(
             }
 
         interpolated = False
+        if bad_channels:
+            raw.info["bads"] = list(bad_channels)
         if interpolate_bads and 0 < len(bad_channels) <= 4:
             _apply_rename_safe_montage(raw)
-            raw.info["bads"] = list(bad_channels)
             raw.interpolate_bads(reset_bads=True, verbose="ERROR")
             interpolated = True
 
         if effective_montage in ("average", "avg"):
-            raw.set_eeg_reference("average", projection=False, verbose="ERROR")
+            # Exclude remaining uninterpolated bad channels from CAR so broken pins cannot poison good channels
+            if len(raw.info["bads"]) < len(ordered_channels):
+                raw.set_eeg_reference("average", projection=False, verbose="ERROR")
         elif effective_montage in ("csd", "laplacian"):
             _apply_rename_safe_montage(raw)
             raw = mne.preprocessing.compute_current_source_density(raw, verbose="ERROR")
@@ -376,39 +395,36 @@ def load_and_preprocess_edf(
         age_years: float | None = None
         sex_label = "Unknown"
         subject_anon_id: str | None = None
-        try:
-            import hashlib as _hashlib
-
-            meas_date = raw.info.get("meas_date")
-            if meas_date is not None:
+        meas_date = raw.info.get("meas_date")
+        if meas_date is not None:
+            try:
                 rec_date_str = meas_date.strftime("%Y-%m-%d")
-            subj_info = raw.info.get("subject_info") or {}
-            sex_code = subj_info.get("sex")
-            if sex_code == 1:
-                sex_label = "M"
-            elif sex_code == 2:
-                sex_label = "F"
-            bday = subj_info.get("birthday")
-            if meas_date is not None and bday is not None:
-                bdate = bday if isinstance(bday, dt.date) else dt.date(*bday[:3])
+            except Exception:
+                rec_date_str = None
+        subj_info = raw.info.get("subject_info") or {}
+        sex_code = subj_info.get("sex")
+        if sex_code == 1:
+            sex_label = "M"
+        elif sex_code == 2:
+            sex_label = "F"
+        bday = subj_info.get("birthday")
+        if meas_date is not None and bday is not None:
+            try:
+                if isinstance(bday, dt.datetime):
+                    bdate = bday.date()
+                elif isinstance(bday, dt.date):
+                    bdate = bday
+                else:
+                    bdate = dt.date(*bday[:3])
                 calc_age = (meas_date.date() - bdate).days / 365.25
                 if 0.5 <= calc_age <= 85.0:
                     age_years = round(float(calc_age), 2)
-            generic_toks = {"", "x", "unknown", "none", "sspe", "patient", "child", "prof", "dr", "eeg", "test"}
-            fn_raw = str(subj_info.get("first_name", "") or "").strip().lower()
-            ln_raw = str(subj_info.get("last_name", "") or "").strip().lower()
-            fn_ok = fn_raw not in generic_toks and len(fn_raw) >= 3 and not any(c.isdigit() for c in fn_raw)
-            ln_ok = ln_raw not in generic_toks and len(ln_raw) >= 3 and not any(c.isdigit() for c in ln_raw)
-            # Strict identity guard: require BOTH non-numeric names OR (non-numeric name + birthday)
-            # to prevent false hash collisions on EDF+ hospital date placeholders (e.g. DD-MMM-YYYY).
-            if (fn_ok and ln_ok) or ((fn_ok or ln_ok) and bday is not None):
-                tok = "|".join(
-                    str(subj_info.get(k, "") or "").strip().lower()
-                    for k in ("first_name", "last_name", "his_id", "birthday", "sex")
-                )
-                subject_anon_id = "ANON_" + _hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10]
+            except Exception:
+                age_years = None
+        try:
+            subject_anon_id = compute_deidentified_subject_hash(subj_info, fallback_id=None)
         except Exception:
-            pass
+            subject_anon_id = None
 
         meta: dict[str, Any] = {
             "edf_path": os.path.abspath(edf_path),
@@ -422,6 +438,7 @@ def load_and_preprocess_edf(
             "age_years": age_years,
             "sex": sex_label,
             "fs": int(cfg.fs),
+            "orig_sfreq": float(orig_sfreq),
             "n_samples": n_out,
             "duration_sec": duration_sec,
             "channels": ordered_channels,
@@ -438,6 +455,78 @@ def load_and_preprocess_edf(
         gc.collect()
 
 
+def preprocess_mimic_array(
+    data_uv: np.ndarray,
+    cfg: SignalConfig | None = None,
+    montage: str | None = None,
+    apply_montage: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """
+    Apply clinical signal conditioning to in-memory synthetic mimic arrays `(19, N)`:
+    pre-LPF 30–70 Hz wideband EMG envelope, 50 Hz notch, and 0.5–30 Hz SOS bandpass.
+    By default (`apply_montage=False`, matching training), spatial re-referencing is skipped
+    because synthetic mimics are already generated in an idealized zero-reference frame
+    (applying CAR cancels uniform synthetic generalized discharges). Pass `apply_montage=True`
+    or an explicit `montage` (`"average"` / `"csd"`) to opt into re-referencing.
+    Returns `(filtered_data_uv, emg_hf_rms_uv)`.
+    """
+    cfg = cfg or SignalConfig()
+    do_montage = bool(apply_montage or (montage is not None))
+    effective_montage = (
+        (montage if montage is not None else cfg.montage_mode).strip().lower()
+        if do_montage
+        else "original"
+    )
+    arr = np.nan_to_num(np.asarray(data_uv, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    fs = float(cfg.fs)
+    nyq = 0.5 * fs
+    n_samples = int(arr.shape[1])
+
+    # 1. Pre-LPF wideband 30-70 Hz EMG envelope
+    emg_hf_rms_uv: np.ndarray | None = None
+    hf_hi = min(70.0, nyq - 2.0)
+    if fs >= 130.0 and hf_hi > 32.0 and n_samples > 32:
+        try:
+            sos_hf = butter(4, [30.0 / nyq, hf_hi / nyq], btype="band", output="sos")
+            hf_filt = sosfiltfilt(sos_hf, arr, axis=1)
+            med_sq = np.median(hf_filt * hf_filt, axis=0)
+            win_rms = max(1, int(round(0.25 * fs)))
+            smooth_sq = uniform_filter1d(med_sq, size=win_rms, mode="nearest")
+            emg_hf_rms_uv = np.sqrt(np.maximum(smooth_sq, 0.0)).astype(np.float32)
+        except Exception:
+            emg_hf_rms_uv = None
+
+    # 2. 50 Hz notch + 0.5-30 Hz zero-phase SOS bandpass
+    if cfg.notch_hz > 0 and cfg.notch_hz < nyq - 1.0 and n_samples > 32:
+        sos_notch = butter(2, [(cfg.notch_hz - 1.0) / nyq, (cfg.notch_hz + 1.0) / nyq], btype="bandstop", output="sos")
+        arr = sosfiltfilt(sos_notch, arr, axis=1)
+
+    if n_samples > 32 and nyq > cfg.l_freq_hz + 1.0:
+        hi_f = min(cfg.h_freq_hz, nyq - 0.5)
+        sos_bp = butter(4, [cfg.l_freq_hz / nyq, hi_f / nyq], btype="band", output="sos")
+        arr = sosfiltfilt(sos_bp, arr, axis=1)
+
+    # 3. Montage parity (CAR / CSD / original)
+    if effective_montage in ("average", "avg"):
+        ch_std = np.std(arr, axis=1)
+        good = (ch_std >= cfg.flat_channel_std_uv) & (np.max(np.abs(arr), axis=1) <= cfg.broken_channel_uv)
+        if np.any(good):
+            ref = np.mean(arr[good], axis=0, keepdims=True)
+            arr = arr - ref
+    elif effective_montage in ("csd", "laplacian"):
+        try:
+            ch_mapped = [_MNE_1020_TEMP_MAP.get(ch, ch) for ch in cfg.standard_10_20[: arr.shape[0]]]
+            info = mne.create_info(ch_names=ch_mapped, sfreq=fs, ch_types="eeg")
+            info.set_montage(mne.channels.make_standard_montage("standard_1020"), on_missing="ignore", verbose="ERROR")
+            raw_tmp = mne.io.RawArray(arr * 1e-6, info, verbose="ERROR")
+            raw_tmp = mne.preprocessing.compute_current_source_density(raw_tmp, verbose="ERROR")
+            arr = raw_tmp.get_data() * 1e6
+        except Exception:
+            arr = arr - np.mean(arr, axis=0, keepdims=True)
+
+    return arr.astype(np.float64, copy=False), emg_hf_rms_uv
+
+
 def _classify_trial_type(trial_type_upper: str) -> int:
     """
     Map normalized uppercase trial_type string to:
@@ -449,6 +538,10 @@ def _classify_trial_type(trial_type_upper: str) -> int:
     tokens = set(re.split(r"[^A-Z0-9]+", trial_type_upper)) - {""}
     if "AMBIGUOUS" in tokens or "AMBIGUOUS_SKIP" in trial_type_upper:
         return -1
+
+    # Explicit photic electrical artifact maps to Artifact (1), not Non-SSPE photic driving (3)
+    if ("PHOTIC" in trial_type_upper or "PHOTO" in trial_type_upper) and "ARTIFACT" in trial_type_upper:
+        return 1
 
     # Check NON_SSPE_NEURO before SSPE so "NON_SSPE_NEURO" never matches "SSPE"
     if (
@@ -512,9 +605,12 @@ def parse_bids_events(tsv_path: str) -> pd.DataFrame:
         )
     )
 
-    onset = pd.to_numeric(df[onset_col], errors="coerce").fillna(0.0).astype(float)
+    onset_raw = pd.to_numeric(df[onset_col], errors="coerce")
+    valid_onset = onset_raw.notna() & np.isfinite(onset_raw.to_numpy(dtype=np.float64))
+    df = df.loc[valid_onset].reset_index(drop=True)
+    onset = onset_raw.loc[valid_onset].reset_index(drop=True).astype(float)
     if dur_col is not None:
-        duration = pd.to_numeric(df[dur_col], errors="coerce").fillna(0.0).astype(float)
+        duration = pd.to_numeric(df[dur_col], errors="coerce").fillna(0.0).clip(lower=0.0).astype(float)
     else:
         duration = pd.Series(0.0, index=df.index, dtype=float)
 
@@ -570,7 +666,7 @@ def build_patient_split_manifest(
         n_non_sspe = int((events["label"] == 3).sum())
 
         if pat_id not in patient_records:
-            cohort = "SUB" if pat_id.upper().startswith("SUB_") else "sub_c"
+            cohort = "sub_c" if pat_id.lower().startswith("sub_c_") else "SUB"
             patient_records[pat_id] = {
                 "patient_id": pat_id,
                 "cohort": cohort,

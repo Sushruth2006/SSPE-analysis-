@@ -15,27 +15,31 @@ Safety & Blinding Guarantees:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 import random
-import shutil
 import sys
 
 import mne
+import numpy as np
 import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from sspe_core.config import STANDARD_10_20
+from sspe_core.preprocessing import clean_channel_name
 from sspe_core.utils import deduplicate_edf_paths, extract_visit_metadata
 
 
 def _scrub_edf_header_pii(edf_path: Path, blind_id: str) -> None:
-    """Anonymize fixed ASCII EDF header fields (bytes 8..176) without altering signal bytes."""
+    """Anonymize fixed ASCII EDF header fields (bytes 8..184: patient, recording, startdate, starttime)."""
     pat_field = f"{blind_id} X X X".ljust(80)[:80].encode("ascii")
     rec_field = f"Startdate 01-JAN-2000 {blind_id} BLINDED_SSPE_STUDY".ljust(80)[:80].encode("ascii")
     date_field = b"01.01.00"
+    time_field = b"00.00.00"
     with open(edf_path, "r+b") as f:
         hdr_ver = f.read(8)
         if not hdr_ver.startswith(b"0"):
@@ -44,6 +48,72 @@ def _scrub_edf_header_pii(edf_path: Path, blind_id: str) -> None:
         f.write(pat_field)
         f.write(rec_field)
         f.write(date_field)
+        f.write(time_field)
+
+
+def _export_blinded_canonical_edf(src_edf: str, dst_edf: Path, blind_id: str) -> tuple[int, float]:
+    """Export a clean 19-channel canonical 10-20 EDF with all EDF+ annotations & PII stripped."""
+    raw = mne.io.read_raw_edf(src_edf, preload=True, verbose="ERROR")
+    try:
+        # Map raw channels to canonical 19-channel 10-20 order without duplicate-rename collisions
+        selected_orig: list[str] = []
+        rename_map: dict[str, str] = {}
+        seen_clean: set[str] = set()
+        for orig_ch in raw.ch_names:
+            cleaned = clean_channel_name(orig_ch)
+            if cleaned in STANDARD_10_20 and cleaned not in seen_clean:
+                selected_orig.append(orig_ch)
+                rename_map[orig_ch] = cleaned
+                seen_clean.add(cleaned)
+
+        missing = [ch for ch in STANDARD_10_20 if ch not in seen_clean]
+        if missing:
+            raise ValueError(f"{Path(src_edf).name} missing canonical 10-20 channels: {missing}")
+
+        raw.pick(selected_orig)
+        raw.rename_channels(rename_map)
+        raw.reorder_channels(list(STANDARD_10_20))
+
+        # Sanitize any non-finite samples before export
+        data = raw.get_data()
+        if not np.all(np.isfinite(data)):
+            raw._data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+
+        # Strip all embedded hospital technician EDF+ Annotations and reset measurement date/time
+        raw.set_annotations(mne.Annotations(onset=[], duration=[], description=[]))
+        raw.set_meas_date(dt.datetime(2000, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc))
+
+        mne.export.export_raw(
+            str(dst_edf),
+            raw,
+            fmt="edf",
+            overwrite=True,
+            verbose="ERROR",
+        )
+    finally:
+        raw.close()
+
+    _scrub_edf_header_pii(dst_edf, blind_id)
+
+    # Strict post-export verification: 0 annotations, exact 19 canonical channels, scrubbed startdate/starttime
+    with open(dst_edf, "rb") as f:
+        hdr = f.read(184)
+    if hdr[168:184] != b"01.01.0000.00.00":
+        raise RuntimeError(f"Header date/time scrub verification failed for {dst_edf.name}: {hdr[168:184]!r}")
+
+    raw_chk = mne.io.read_raw_edf(str(dst_edf), preload=False, verbose="ERROR")
+    try:
+        if len(raw_chk.annotations) != 0:
+            raise RuntimeError(
+                f"Blinding check failed: {dst_edf.name} still contains {len(raw_chk.annotations)} EDF annotations!"
+            )
+        if list(raw_chk.ch_names) != list(STANDARD_10_20):
+            raise RuntimeError(f"Channel order verification failed for {dst_edf.name}: {raw_chk.ch_names}")
+        n_ch = len(raw_chk.ch_names)
+        dur_s = round(float(raw_chk.n_times) / float(raw_chk.info["sfreq"]), 1)
+    finally:
+        raw_chk.close()
+    return n_ch, dur_s
 
 
 def _write_blind_gui(share_dir: Path) -> None:
@@ -53,6 +123,7 @@ def _write_blind_gui(share_dir: Path) -> None:
 Controls:
   Right / Left Arrow (or D / A) : Next / Previous 10-second page
   Up / Down Arrow               : Increase / Decrease amplitude gain
+  M                             : Toggle Montage (Average Ref <-> Double-Banana Bipolar <-> Referential)
   Number keys 1 / 2 / 3 / 4     : Select active label class
       1 = CONFIRMED_SSPE (Radermecker complex)
       2 = ARTIFACT (blink / EMG / movement / electrode pop)
@@ -67,12 +138,32 @@ Controls:
 from __future__ import annotations
 
 from pathlib import Path
-import sys
+import re
 
 import matplotlib.pyplot as plt
 import mne
 import numpy as np
 import pandas as pd
+
+STANDARD_10_20 = [
+    "Fp1", "Fp2", "F7", "F3", "Fz", "F4", "F8",
+    "T3", "C3", "Cz", "C4", "T4",
+    "T5", "P3", "Pz", "P4", "T6",
+    "O1", "O2",
+]
+
+_CH_ALIASES = {"T7": "T3", "T8": "T4", "P7": "T5", "P8": "T6"}
+_CANON_LOWER = {c.lower(): c for c in STANDARD_10_20}
+
+BIPOLAR_BANANA_PAIRS = [
+    ("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),
+    ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2"),
+    ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),
+    ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2"),
+    ("Fz", "Cz"), ("Cz", "Pz"),
+]
+
+MONTAGE_MODES = ["Average Ref (CAR)", "Double-Banana Bipolar", "Referential (Raw)"]
 
 CLASSES = {
     "1": ("CONFIRMED_SSPE", "#D55E00"),
@@ -80,6 +171,15 @@ CLASSES = {
     "3": ("BACKGROUND", "#009E73"),
     "4": ("NON_SSPE_NEURO", "#0072B2"),
 }
+
+
+def _clean_ch(name: str) -> str:
+    s = re.sub(r"^EEG\\s+", "", str(name).strip(), flags=re.IGNORECASE)
+    s = re.split(r"[-\\s]", s)[0].strip()
+    up = s.upper()
+    if up in _CH_ALIASES:
+        return _CH_ALIASES[up]
+    return _CANON_LOWER.get(s.lower(), s)
 
 
 class BlindEEGAnnotator:
@@ -91,6 +191,7 @@ class BlindEEGAnnotator:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.idx = 0
         self.active_key = "1"
+        self.montage_idx = 0
         self.page_sec = 10.0
         self.t0 = 0.0
         self.spacing_uv = 180.0
@@ -105,14 +206,49 @@ class BlindEEGAnnotator:
     def _tsv_path(self) -> Path:
         return self.out_dir / f"{self.edfs[self.idx].stem}_events.tsv"
 
+    def _apply_montage(self) -> tuple[np.ndarray, list[str]]:
+        mode = MONTAGE_MODES[self.montage_idx]
+        if mode == "Average Ref (CAR)":
+            ref = np.mean(self.raw_uv, axis=0, keepdims=True)
+            return self.raw_uv - ref, list(self.ch_names)
+        if mode == "Double-Banana Bipolar":
+            idx_map = {c: i for i, c in enumerate(self.ch_names)}
+            rows, lbls = [], []
+            for a, b in BIPOLAR_BANANA_PAIRS:
+                if a in idx_map and b in idx_map:
+                    rows.append(self.raw_uv[idx_map[a]] - self.raw_uv[idx_map[b]])
+                    lbls.append(f"{a}-{b}")
+            if rows:
+                return np.stack(rows, axis=0), lbls
+        return self.raw_uv, list(self.ch_names)
+
     def _load_current(self) -> None:
         p = self.edfs[self.idx]
         raw = mne.io.read_raw_edf(str(p), preload=True, verbose="ERROR")
-        raw.filter(0.5, 30.0, verbose="ERROR")
-        self.fs = float(raw.info["sfreq"])
-        self.ch_names = list(raw.ch_names[:19])
-        self.data_uv = raw.get_data(picks=self.ch_names) * 1e6
-        self.dur_sec = self.data_uv.shape[1] / self.fs
+        try:
+            picked, rename_map, seen = [], {}, set()
+            for ch in raw.ch_names:
+                c = _clean_ch(ch)
+                if c in STANDARD_10_20 and c not in seen:
+                    picked.append(ch)
+                    rename_map[ch] = c
+                    seen.add(c)
+            if len(picked) == len(STANDARD_10_20):
+                raw.pick(picked)
+                raw.rename_channels(rename_map)
+                raw.reorder_channels(STANDARD_10_20)
+            else:
+                raw.pick(raw.ch_names[:19])
+            fs = float(raw.info["sfreq"])
+            if fs > 102.0:
+                raw.notch_filter(50.0, verbose="ERROR")
+            raw.filter(0.5, min(30.0, fs * 0.45), verbose="ERROR")
+            self.fs = fs
+            self.ch_names = list(raw.ch_names)
+            self.raw_uv = raw.get_data() * 1e6
+        finally:
+            raw.close()
+        self.dur_sec = self.raw_uv.shape[1] / self.fs
         self.t0 = 0.0
         tsv = self._tsv_path()
         if tsv.exists() and tsv.stat().st_size > 30:
@@ -131,11 +267,12 @@ class BlindEEGAnnotator:
 
     def _redraw(self) -> None:
         self.ax.clear()
+        disp_uv, disp_names = self._apply_montage()
         s0 = max(0, int(self.t0 * self.fs))
-        s1 = min(self.data_uv.shape[1], int((self.t0 + self.page_sec) * self.fs))
+        s1 = min(disp_uv.shape[1], int((self.t0 + self.page_sec) * self.fs))
         t = np.arange(s0, s1) / self.fs
-        seg = self.data_uv[:, s0:s1]
-        for i, ch in enumerate(self.ch_names):
+        seg = disp_uv[:, s0:s1]
+        for i, _ch in enumerate(disp_names):
             self.ax.plot(t, seg[i] - i * self.spacing_uv, color="#1E293B", linewidth=0.75)
         for ev in self.events:
             on, dur, tt = float(ev["onset"]), float(ev["duration"]), str(ev["trial_type"])
@@ -144,14 +281,15 @@ class BlindEEGAnnotator:
                 self.ax.axvspan(on, on + dur, color=col, alpha=0.22)
                 self.ax.text(on + dur / 2.0, 0.7 * self.spacing_uv, tt, ha="center", fontsize=7.5, color=col, fontweight="bold")
         lbl, _ = CLASSES[self.active_key]
-        self.ax.set_yticks([-i * self.spacing_uv for i in range(len(self.ch_names))])
-        self.ax.set_yticklabels(self.ch_names, fontsize=8)
+        self.ax.set_yticks([-i * self.spacing_uv for i in range(len(disp_names))])
+        self.ax.set_yticklabels(disp_names, fontsize=8)
         self.ax.set_xlim(self.t0, self.t0 + self.page_sec)
-        self.ax.set_ylim(-len(self.ch_names) * self.spacing_uv, 1.2 * self.spacing_uv)
-        self.ax.set_xlabel("Time (s) | Click trace to mark 2.0s event | Arrows=Scroll/Gain | 1-4=Class | U=Undo | S=Save | N/P=Next/Prev EDF")
+        self.ax.set_ylim(-len(disp_names) * self.spacing_uv, 1.2 * self.spacing_uv)
+        self.ax.set_xlabel("Time (s) | Click=Mark 2s | Arrows=Scroll/Gain | M=Montage | 1-4=Class | U=Undo | S=Save | N/P=Next/Prev")
         self.ax.set_title(
             f"[{self.idx + 1}/{len(self.edfs)}] {self.edfs[self.idx].name} | "
-            f"Active Class [{self.active_key}]: {lbl} | Marked: {len(self.events)} events"
+            f"Montage: {MONTAGE_MODES[self.montage_idx]} | "
+            f"Class [{self.active_key}]: {lbl} | Marked: {len(self.events)}"
         )
         self.fig.canvas.draw_idle()
 
@@ -173,6 +311,8 @@ class BlindEEGAnnotator:
             self.spacing_uv = max(40.0, self.spacing_uv * 0.8)
         elif k == "down":
             self.spacing_uv = min(800.0, self.spacing_uv * 1.25)
+        elif k == "m":
+            self.montage_idx = (self.montage_idx + 1) % len(MONTAGE_MODES)
         elif k in CLASSES:
             self.active_key = k
         elif k == "u" and self.events:
@@ -199,8 +339,24 @@ if __name__ == "__main__":
     (share_dir / "blind_rater_gui.py").write_text(gui_code, encoding="utf-8")
     bat = (
         "@echo off\n"
+        "setlocal\n"
         "cd /d \"%~dp0\"\n"
-        "\"%~dp0..\\..\\.venv\\Scripts\\python.exe\" blind_rater_gui.py\n"
+        "if exist \"%~dp0..\\..\\.venv\\Scripts\\python.exe\" (\n"
+        "    \"%~dp0..\\..\\.venv\\Scripts\\python.exe\" blind_rater_gui.py\n"
+        "    goto :done\n"
+        ")\n"
+        "where py >nul 2>&1\n"
+        "if %errorlevel%==0 (\n"
+        "    py -3 blind_rater_gui.py\n"
+        "    goto :done\n"
+        ")\n"
+        "where python >nul 2>&1\n"
+        "if %errorlevel%==0 (\n"
+        "    python blind_rater_gui.py\n"
+        "    goto :done\n"
+        ")\n"
+        "echo ERROR: Python 3 not found. Please install Python 3 with mne, matplotlib, numpy, pandas.\n"
+        ":done\n"
         "pause\n"
     )
     (share_dir / "launch_rater_gui.bat").write_text(bat, encoding="utf-8")
@@ -238,13 +394,7 @@ def main() -> int:
     for idx, (orig_pid, src_edf) in enumerate(items, 1):
         alias = f"RATER_{idx:02d}"
         dst_edf = edf_out_dir / f"{alias}.edf"
-        shutil.copy2(src_edf, dst_edf)
-        _scrub_edf_header_pii(dst_edf, alias)
-        # Verify scrubbed copy still reads cleanly with MNE
-        raw_chk = mne.io.read_raw_edf(str(dst_edf), preload=False, verbose="ERROR")
-        n_ch = len(raw_chk.ch_names)
-        dur_s = round(float(raw_chk.n_times) / float(raw_chk.info["sfreq"]), 1)
-        raw_chk.close()
+        n_ch, dur_s = _export_blinded_canonical_edf(src_edf, dst_edf, alias)
 
         src_tsv = Path(src_edf).with_name(f"{Path(src_edf).stem}_events.tsv")
         tmpl_tsv = tsv_out_dir / f"{alias}_events.tsv"
@@ -265,22 +415,33 @@ def main() -> int:
 
     key_path = priv_dir / "blind_key.json"
     key_path.write_text(
-        json.dumps({"seed": 2026, "header_pii_scrubbed": True, "n_recordings": len(blind_key), "mapping": blind_key}, indent=2),
+        json.dumps(
+            {
+                "seed": 2026,
+                "header_pii_scrubbed": True,
+                "edf_annotations_stripped": True,
+                "canonical_19ch_1020": True,
+                "n_recordings": len(blind_key),
+                "mapping": blind_key,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     _write_blind_gui(share_dir)
 
     instructions = f"""# Blinded Second-Neurologist Annotation Instructions (SSPE Radermecker Study)
 
-Thank you for serving as the independent blinded reviewer for these **{len(blind_key)} anonymized, header-scrubbed EEG recordings** (`RATER_01.edf` – `RATER_{len(blind_key):02d}.edf`).
+Thank you for serving as the independent blinded reviewer for these **{len(blind_key)} anonymized, header-scrubbed, annotation-stripped 19-channel 10-20 EEG recordings** (`RATER_01.edf` – `RATER_{len(blind_key):02d}.edf`).
 
 ## Strict Blinding Rules
-- All patient identifiers, original filenames, and hospital recording dates have been scrubbed from these `.edf` headers.
+- All patient identifiers, original filenames, hospital recording dates/times, and embedded EDF+ technician annotations have been completely removed.
+- Every recording is standardized to the 19 canonical 10-20 scalp EEG channels (`Fp1..O2`).
 - You are **completely blinded** to Rater 1's labels and all AI predictions.
 
 ## Quickest Way to Annotate (Built-In Offline GUI)
 Double-click **`launch_rater_gui.bat`** inside this folder (or run `python blind_rater_gui.py`):
-- **`←` / `→` arrows:** Scroll 10-second EEG pages | **`↑` / `↓` arrows:** Adjust gain
+- **`←` / `→` arrows:** Scroll 10-second EEG pages | **`↑` / `↓` arrows:** Adjust gain | **`M`:** Toggle montage (Average Ref / Double-Banana Bipolar / Referential)
 - **Keys `1`–`4`:** Pick event class (`1 = CONFIRMED_SSPE`, `2 = ARTIFACT`, `3 = BACKGROUND`, `4 = NON_SSPE_NEURO`)
 - **Left-click on trace:** Mark a 2.0 s event centered at your click
 - **`U`:** Undo last mark | **`S`:** Save `_events.tsv` | **`N` / `P`:** Next / Previous EDF

@@ -1,28 +1,29 @@
-# Core Scientific & Deep Learning Stack (Python 3.13 / Windows 11)
-torch>=2.12.0
-numpy>=2.4.0
-scipy>=1.17.0
-pandas>=3.0.0
-mne>=1.12.0
-scikit-learn>=1.9.0
-numba>=0.65.0
+# Core Scientific & Deep Learning Stack (Python 3.12 - 3.13)
+torch>=2.6.0
+numpy>=2.0.0
+scipy>=1.14.0
+pandas>=2.2.0
+mne>=1.9.0
+edfio>=0.4.0
+scikit-learn>=1.6.0
+numba>=0.61.0
 hmmlearn>=0.3.3
-pacmap>=0.9.1
-joblib>=1.5.0
-pyarrow>=24.0.0
-tqdm>=4.68.0
-matplotlib>=3.10.0
+pacmap>=0.8.0
+joblib>=1.4.0
+pyarrow>=18.0.0
+requests>=2.31.0
+tqdm>=4.66.0
+matplotlib>=3.9.0
 
 # Hardware Acceleration (OpenVINO GPU/NPU/CPU & ONNX)
-openvino>=2026.2.0
-onnx>=1.22.0
-onnxscript>=0.7.0
+openvino>=2025.0.0
+onnx>=1.17.0
+onnxscript>=0.2.0
 
 # Clinical Dashboard & Visualization
-streamlit>=1.58.0
-plotly>=6.8.0
-networkx>=3.6.0
-statsmodels>=0.14.6
+streamlit>=1.45.0
+plotly>=6.0.0
+networkx>=3.4.0
 
 # Testing & Development
-pytest>=9.2.0
+pytest>=8.0.0

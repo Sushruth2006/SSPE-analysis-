@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gc
+import hashlib
 import json
 import logging
 import multiprocessing
@@ -29,7 +30,7 @@ from sspe_core.biophysics import (
     precompute_recording_context_features,
     precompute_recording_cwt_summaries,
 )
-from sspe_core.checkpoint import load_checkpoint
+from sspe_core.checkpoint import build_signal_config_from_meta, load_checkpoint
 from sspe_core.config import (
     InferenceConfig,
     SignalConfig,
@@ -93,6 +94,14 @@ def _sanitize_ckpt_id(identifier: str) -> str:
     return "".join(c if (c.isalnum() or c in ("-", "_", ".")) else "_" for c in identifier)
 
 
+def _compute_file_sha256_short(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
 def _save_recording_checkpoint(
     meta_dir: str,
     recording_id: str,
@@ -100,6 +109,7 @@ def _save_recording_checkpoint(
     weights_basename: str,
     pat_rows: list[dict[str, Any]],
     pat_latents: dict[str, np.ndarray],
+    run_fingerprint: Mapping[str, Any] | None = None,
 ) -> None:
     """Atomically persist per-recording completion metadata and latent vectors for `--resume`."""
     os.makedirs(meta_dir, exist_ok=True)
@@ -121,6 +131,7 @@ def _save_recording_checkpoint(
         "recording_id": recording_id,
         "edf_path": os.path.abspath(edf_path),
         "weights_basename": weights_basename,
+        "run_fingerprint": dict(run_fingerprint) if run_fingerprint else None,
         "rows": pat_rows,
     }
     json_tmp = f"{json_path}.tmp"
@@ -133,8 +144,10 @@ def _load_recording_checkpoint(
     meta_dir: str,
     recording_id: str,
     weights_basename: str,
+    run_fingerprint: Mapping[str, Any] | None = None,
+    waveform_store: WaveformStore | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, np.ndarray]] | None:
-    """Load per-recording checkpoint if present and matching the current weights."""
+    """Load per-recording checkpoint if present, matching fingerprint/weights, and shards verified."""
     safe_id = _sanitize_ckpt_id(recording_id)
     json_path = os.path.join(meta_dir, f"{safe_id}.json")
     latents_path = os.path.join(meta_dir, f"{safe_id}_latents.npz")
@@ -146,6 +159,11 @@ def _load_recording_checkpoint(
             payload = json.load(f)
         if payload.get("weights_basename") != weights_basename:
             return None
+        saved_fp = payload.get("run_fingerprint")
+        if run_fingerprint is not None and saved_fp is not None:
+            for k, v in run_fingerprint.items():
+                if saved_fp.get(k) != v:
+                    return None
         rows = list(payload.get("rows") or [])
         latents: dict[str, np.ndarray] = {}
         if rows:
@@ -157,6 +175,13 @@ def _load_recording_checkpoint(
             for r in rows:
                 if str(r["Burst_ID"]) not in latents:
                     return None
+            if waveform_store is not None:
+                pat_ids = {str(r["Patient_ID"]) for r in rows}
+                for pid in pat_ids:
+                    avail = set(waveform_store.list_burst_ids(pid))
+                    need = [str(r["Burst_ID"]) for r in rows if str(r["Patient_ID"]) == pid]
+                    if not all(b in avail for b in need):
+                        return None
         return rows, latents
     except Exception as exc:
         logger.warning("Ignoring corrupt checkpoint for '%s' (%s).", recording_id, exc)
@@ -291,7 +316,7 @@ class ManualLabellingGUI:
         out_dir: str,
         sig_cfg: SignalConfig | None = None,
         interpolate_bads: bool = True,
-        montage: str = "original",
+        montage: str = "average",
     ) -> None:
         self.edf_files = deduplicate_edf_paths(edf_files)
         self.out_dir = os.path.abspath(out_dir)
@@ -775,9 +800,11 @@ def process_patient(
                 p_art = float(probs_mat[idx, 1]) if n_cls >= 2 else 0.0
                 p_bg = float(probs_mat[idx, 2]) if n_cls >= 3 else 0.0
                 p_non_sspe = float(probs_mat[idx, 3]) if n_cls >= 4 else 0.0
-                t_start = float(batch["starts"][idx]) / float(sig_cfg.fs)
+                start_samp = int(batch["starts"][idx])
+                t_start = float(start_samp) / float(sig_cfg.fs)
                 candidates.append(
                     {
+                        "start_sample": start_samp,
                         "timestamp_start": t_start,
                         "true_burst_time": float(batch["true_burst_time_sec"][idx]),
                         "conf": conf,
@@ -786,7 +813,6 @@ def process_patient(
                         "p_background": p_bg,
                         "p_non_sspe": p_non_sspe,
                         "latent": np.asarray(latents[idx], dtype=np.float32).copy(),
-                        "raw_window": np.asarray(batch["raw_wins"][idx], dtype=np.float32).copy(),
                         "physics": np.asarray(batch["physics_14d"][idx], dtype=np.float32).copy(),
                         "p2p_uv": float(batch["burst_peak_to_peak_uv"][idx]),
                         "bsi": float(batch["bsi"][idx]),
@@ -820,6 +846,17 @@ def process_patient(
         stitch_sec=3.0,
     )
 
+    # Slice (19, window_samples) raw_window ONLY for post-NMS survivors (32x less pre-NMS RAM)
+    win_len = int(sig_cfg.window_samples)
+    total_samps = int(data_uv.shape[1])
+    for cand in deduped:
+        s0 = max(0, int(cand["start_sample"]))
+        e0 = min(total_samps, s0 + win_len)
+        w_buf = np.zeros((data_uv.shape[0], win_len), dtype=np.float32)
+        if e0 > s0:
+            w_buf[:, : e0 - s0] = data_uv[:, s0:e0]
+        cand["raw_window"] = np.nan_to_num(w_buf, nan=0.0, posinf=0.0, neginf=0.0)
+
     if not deduped:
         diff_empty = verify_recording_sspe_differential(
             [],
@@ -837,6 +874,38 @@ def process_patient(
             float(diff_empty["mimic_score"]),
         )
         return [], {}
+
+    # Run differential gate BEFORE launching interactive HITL GUI so obvious non-SSPE/artifact recordings skip manual clicking
+    if not auto_accept:
+        pre_waves = {f"{recording_id}_{float(c['true_burst_time']):.3f}": c["raw_window"] for c in deduped}
+        pre_rows = [
+            {
+                "Burst_ID": f"{recording_id}_{float(c['true_burst_time']):.3f}",
+                "Timestamp_s": float(c["true_burst_time"]),
+                "P_SSPE": float(c["p_sspe"]),
+                "P_Artifact": float(c["p_artifact"]),
+                "P_NonSSPE_Neuro": float(c["p_non_sspe"]),
+                "Macro_Periodicity_4_16s": float(c["physics"][12]),
+                "Fast_Rhythmicity_05_35hz": float(c["physics"][13]),
+            }
+            for c in deduped
+        ]
+        pre_diff = verify_recording_sspe_differential(
+            pre_rows,
+            waveforms_by_id=pre_waves,
+            all_window_probs=all_window_probs,
+            context_summaries=context_summaries,
+            cz_idx=cz_idx,
+        )
+        if str(pre_diff["verdict"]) in _NON_SSPE_VERDICTS:
+            logger.info(
+                "  [Differential Pre-Filter] Skipping HITL GUI for %s (verdict=%s, R=%.3f, mimic=%.3f).",
+                recording_id,
+                pre_diff["verdict"],
+                float(pre_diff["recording_stereotypy_r"]),
+                float(pre_diff["mimic_score"]),
+            )
+            return [], {}
 
     if auto_accept:
         approved_bursts = deduped
@@ -1017,12 +1086,13 @@ def analyze_cohort(
     threshold: float | None = None,
     auto_accept: bool = False,
     interpolate_bads: bool = True,
-    montage: str = "average",
+    montage: str | None = None,
     legacy_npz: bool = False,
     resume: bool = False,
     max_files: int | None = None,
 ) -> pd.DataFrame | None:
     """Run AI inference, cross-patient invariants, GMM/HMM/PaCMAP staging, and persist artifacts."""
+    _STOP_EVENT.clear()
     edf_list = deduplicate_edf_paths(edf_files)
     if not edf_list:
         logger.error("No EDF files found to process.")
@@ -1044,11 +1114,12 @@ def analyze_cohort(
     os.makedirs(abs_out_dir, exist_ok=True)
 
     resolved_weights = _resolve_weights_path(weights_path)
-    sig_cfg = SignalConfig(montage_mode=montage)
     enable_ov, device_order, pt_device = _resolve_device_settings(device)
 
     logger.info("Loading checkpoint '%s'...", resolved_weights)
     model, ckpt_meta = load_checkpoint(resolved_weights, device="cpu", for_inference=True)
+    sig_cfg = build_signal_config_from_meta(ckpt_meta, montage_override=montage)
+    eff_montage = sig_cfg.montage_mode
     calib_meta = dict(ckpt_meta.get("calibration") or {})
     temperature = float(calib_meta.get("temperature", 1.0))
     class_bias = calib_meta.get("class_bias")
@@ -1073,11 +1144,12 @@ def analyze_cohort(
         pytorch_device=pt_device,
     )
     logger.info(
-        "InferenceEngine initialized: backend=%s | schema=%s | classes=%d | cond_dim=%d | T=%.3f | threshold=%.2f",
+        "InferenceEngine initialized: backend=%s | schema=%s | classes=%d | cond_dim=%d | montage=%s | T=%.3f | threshold=%.2f",
         engine.backend_name,
         ckpt_meta.get("schema_version"),
         int(model.config.num_clinical_classes),
         int(model.config.cond_dim),
+        eff_montage,
         temperature,
         eff_threshold,
     )
@@ -1085,6 +1157,13 @@ def analyze_cohort(
     waveforms_dir = os.path.join(abs_out_dir, "waveforms")
     patient_meta_dir = os.path.join(waveforms_dir, "_patient_meta")
     weights_basename = os.path.basename(resolved_weights)
+    run_fingerprint = {
+        "weights_sha256": _compute_file_sha256_short(resolved_weights) if os.path.isfile(resolved_weights) else weights_basename,
+        "threshold": round(float(eff_threshold), 4),
+        "montage_mode": str(eff_montage),
+        "interpolate_bads": bool(interpolate_bads),
+        "temperature": round(float(temperature), 4),
+    }
     waveform_store = WaveformStore(waveforms_dir)
     saved_patients: set[str] = set()
     legacy_waveforms: dict[str, np.ndarray] | None = {} if legacy_npz else None
@@ -1101,7 +1180,13 @@ def analyze_cohort(
 
             rec_id = extract_patient_id(edf_path)
             resumed = (
-                _load_recording_checkpoint(patient_meta_dir, rec_id, weights_basename)
+                _load_recording_checkpoint(
+                    patient_meta_dir,
+                    rec_id,
+                    weights_basename,
+                    run_fingerprint=run_fingerprint,
+                    waveform_store=waveform_store,
+                )
                 if resume
                 else None
             )
@@ -1160,7 +1245,7 @@ def analyze_cohort(
                         threshold=eff_threshold,
                         auto_accept=auto_accept,
                         interpolate_bads=interpolate_bads,
-                        montage=montage,
+                        montage=eff_montage,
                         waveform_store=waveform_store,
                         saved_patients=saved_patients,
                         collect_legacy_waveforms=legacy_waveforms,
@@ -1176,6 +1261,7 @@ def analyze_cohort(
                         weights_basename=weights_basename,
                         pat_rows=pat_rows,
                         pat_latents=pat_latents,
+                        run_fingerprint=run_fingerprint,
                     )
 
             if pat_rows:
@@ -1294,8 +1380,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--montage",
         choices=["original", "average", "laplacian"],
-        default="average",
-        help="Spatial EEG re-referencing montage (default: average reference).",
+        default=None,
+        help="Spatial EEG re-referencing montage (defaults to checkpoint preprocessing_config or 'average').",
     )
     parser.add_argument(
         "--legacy-npz",
@@ -1380,6 +1466,7 @@ def _run_interactive_menu() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    _STOP_EVENT.clear()
     _install_signal_handlers()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -1409,13 +1496,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         if not unlabeled:
             logger.info("All %d EDF file(s) already labelled.", len(all_edfs))
             return
-        sig_cfg = SignalConfig(montage_mode=args.montage)
+        label_montage = args.montage or "average"
+        sig_cfg = SignalConfig(montage_mode=label_montage)
         _gui = ManualLabellingGUI(
             unlabeled,
             out_dir=out_dir,
             sig_cfg=sig_cfg,
             interpolate_bads=args.interpolate_bads,
-            montage=args.montage,
+            montage=label_montage,
         )
         plt.show(block=True)
         return

@@ -100,7 +100,67 @@ def _cluster_bootstrap_kappa_ci(grids_1: list[np.ndarray], grids_2: list[np.ndar
     return round(float(np.percentile(ks, 2.5)), 4), round(float(np.percentile(ks, 97.5)), 4)
 
 
+def _active_annotated_intervals(
+    ev_df: pd.DataFrame,
+    dur_sec: float,
+    max_gap_sec: float = 35.0,
+    pad_sec: float = 10.0,
+) -> list[tuple[float, float]]:
+    """Derive contiguous active annotated intervals so unannotated multi-minute gaps are not scored as negative."""
+    if ev_df.empty:
+        return []
+    ordered = ev_df.sort_values("onset")
+    intervals: list[tuple[float, float]] = []
+    cur_s: float | None = None
+    cur_e: float | None = None
+    for _, row in ordered.iterrows():
+        s = max(0.0, float(row["onset"]))
+        e = min(dur_sec, max(s + 1.0, float(row["onset"]) + max(float(row["duration"]), 1.0)))
+        if cur_s is None or cur_e is None:
+            cur_s, cur_e = s, e
+        elif (s - cur_e) <= max_gap_sec:
+            cur_e = max(cur_e, e)
+        else:
+            intervals.append((max(0.0, cur_s - pad_sec), min(dur_sec, cur_e + pad_sec)))
+            cur_s, cur_e = s, e
+    if cur_s is not None and cur_e is not None:
+        intervals.append((max(0.0, cur_s - pad_sec), min(dur_sec, cur_e + pad_sec)))
+    # Merge any overlapping padded intervals
+    merged: list[tuple[float, float]] = []
+    for s, e in sorted(intervals):
+        if not merged or s > merged[-1][1]:
+            merged.append((s, e))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+    return merged
+
+
+def _intervals_to_mask(
+    intervals: list[tuple[float, float]],
+    n_bins: int,
+    bin_sec: float = 2.0,
+) -> np.ndarray:
+    mask = np.zeros(n_bins, dtype=bool)
+    for s, e in intervals:
+        i0 = max(0, int(np.floor(s / bin_sec)))
+        i1 = min(n_bins, int(np.ceil(e / bin_sec)))
+        mask[i0:i1] = True
+    return mask
+
+
+def _filter_events_to_intervals(ev_df: pd.DataFrame, intervals: list[tuple[float, float]]) -> pd.DataFrame:
+    if ev_df.empty or not intervals:
+        return ev_df.iloc[0:0].copy()
+    centers = ev_df["center"].to_numpy(dtype=float)
+    keep = np.zeros(len(centers), dtype=bool)
+    for s, e in intervals:
+        keep |= (centers >= s) & (centers <= e)
+    return ev_df.loc[keep].reset_index(drop=True)
+
+
 def _ai_events_from_cohort_csv(patient_id: str, cohort_df: pd.DataFrame) -> pd.DataFrame:
+    if cohort_df.empty or "Patient_ID" not in cohort_df.columns or "Timestamp_s" not in cohort_df.columns:
+        return pd.DataFrame(columns=["onset", "duration", "center", "end", "label"])
     sub = cohort_df[cohort_df["Patient_ID"].astype(str) == str(patient_id)]
     if sub.empty:
         return pd.DataFrame(columns=["onset", "duration", "center", "end", "label"])
@@ -152,7 +212,8 @@ def main() -> int:
     r2_dir = Path(args.rater2_dir)
     cohort_df = pd.read_csv(args.cohort_csv, low_memory=False) if Path(args.cohort_csv).exists() else pd.DataFrame()
 
-    g1_list, g2_list, gai_list, gcons_list = [], [], [], []
+    g1_list, g2_r1span_list, gai_r1span_list, gcons_list = [], [], [], []
+    g2_full_list, gai_full_list = [], []
     f1_h12, f1_ai1, f1_ai2 = [], [], []
     per_rec: list[dict[str, Any]] = []
 
@@ -171,22 +232,39 @@ def main() -> int:
             float(ev1["end"].max()) if not ev1.empty else 60.0,
             float(ev2["end"].max()) if not ev2.empty else 60.0,
         )
-        g1 = _intervals_to_binary_grid(ev1, dur, bin_sec=args.bin_sec, target_label=0)
-        g2 = _intervals_to_binary_grid(ev2, dur, bin_sec=args.bin_sec, target_label=0)
-        gai = _intervals_to_binary_grid(ev_ai, dur, bin_sec=args.bin_sec, target_label=0)
-        gcons = (g1 & g2).astype(np.int32)
+        g1_full = _intervals_to_binary_grid(ev1, dur, bin_sec=args.bin_sec, target_label=0)
+        g2_full = _intervals_to_binary_grid(ev2, dur, bin_sec=args.bin_sec, target_label=0)
+        gai_full = _intervals_to_binary_grid(ev_ai, dur, bin_sec=args.bin_sec, target_label=0)
 
-        m_12 = _agreement_metrics(g1, g2)
-        m_ai1 = _agreement_metrics(gai, g1)
-        m_ai2 = _agreement_metrics(gai, g2)
-        f12 = _event_f1_tolerance(ev1, ev2)
-        fa1 = _event_f1_tolerance(ev_ai, ev1)
+        # Restrict Rater-1 comparisons strictly to Rater 1's active annotated span (avoid treating unannotated minutes as negative)
+        r1_intervals = _active_annotated_intervals(ev1, dur, max_gap_sec=35.0, pad_sec=10.0)
+        r1_mask = _intervals_to_mask(r1_intervals, len(g1_full), bin_sec=args.bin_sec)
+        if not np.any(r1_mask):
+            r1_mask = np.ones_like(g1_full, dtype=bool)
+            r1_intervals = [(0.0, dur)]
+
+        g1 = g1_full[r1_mask]
+        g2_r1 = g2_full[r1_mask]
+        gai_r1 = gai_full[r1_mask]
+        gcons = (g1 & g2_r1).astype(np.int32)
+
+        ev2_r1 = _filter_events_to_intervals(ev2, r1_intervals)
+        ev_ai_r1 = _filter_events_to_intervals(ev_ai, r1_intervals)
+
+        m_12 = _agreement_metrics(g1, g2_r1)
+        m_ai1 = _agreement_metrics(gai_r1, g1)
+        m_ai2 = _agreement_metrics(gai_full, g2_full)
+        f12 = _event_f1_tolerance(ev1, ev2_r1)
+        fa1 = _event_f1_tolerance(ev_ai_r1, ev1)
         fa2 = _event_f1_tolerance(ev_ai, ev2)
 
         per_rec.append(
             {
                 "blind_id": item["blind_id"],
                 "patient_id": item["original_patient_id"],
+                "duration_sec": round(dur, 1),
+                "r1_active_span_sec": round(float(sum(e - s for s, e in r1_intervals)), 1),
+                "r1_span_fraction": round(float(np.mean(r1_mask)), 3),
                 "rater1_vs_rater2_kappa": m_12["cohen_kappa"],
                 "rater1_vs_rater2_event_f1": round(f12, 4),
                 "ai_vs_rater1_kappa": m_ai1["cohen_kappa"],
@@ -194,9 +272,11 @@ def main() -> int:
             }
         )
         g1_list.append(g1)
-        g2_list.append(g2)
-        gai_list.append(gai)
+        g2_r1span_list.append(g2_r1)
+        gai_r1span_list.append(gai_r1)
         gcons_list.append(gcons)
+        g2_full_list.append(g2_full)
+        gai_full_list.append(gai_full)
         f1_h12.append(f12)
         f1_ai1.append(fa1)
         f1_ai2.append(fa2)
@@ -218,10 +298,11 @@ def main() -> int:
         "n_completed_recordings": len(g1_list),
         "n_total_recordings": len(mapping),
         "bin_sec": float(args.bin_sec),
-        "human_r1_vs_human_r2": _pack(g1_list, g2_list, f1_h12),
-        "ai_vs_human_r1": _pack(gai_list, g1_list, f1_ai1),
-        "ai_vs_human_r2": _pack(gai_list, g2_list, f1_ai2),
-        "ai_vs_consensus_r1_and_r2": _pack(gai_list, gcons_list),
+        "r1_active_span_masked": True,
+        "human_r1_vs_human_r2": _pack(g1_list, g2_r1span_list, f1_h12),
+        "ai_vs_human_r1": _pack(gai_r1span_list, g1_list, f1_ai1),
+        "ai_vs_human_r2": _pack(gai_full_list, g2_full_list, f1_ai2),
+        "ai_vs_consensus_r1_and_r2": _pack(gai_r1span_list, gcons_list),
         "per_recording": per_rec,
     }
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

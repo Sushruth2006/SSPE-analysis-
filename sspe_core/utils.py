@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import glob
+import hashlib
 import logging
 import os
 import random
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -19,17 +20,50 @@ _BIDS_SUB_SES_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_GENERIC_SUBJECT_TOKENS: frozenset[str] = frozenset(
+    {"", "x", "unknown", "none", "sspe", "patient", "child", "prof", "dr", "eeg", "test"}
+)
+
 
 def set_seed(seed: int = 42, deterministic: bool = False) -> None:
-    """Set deterministic RNG seeds across Python, NumPy, and PyTorch."""
+    """Set deterministic RNG seeds across Python, NumPy, and PyTorch (CPU/CUDA/XPU)."""
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        try:
+            torch.xpu.manual_seed_all(seed)
+        except Exception:
+            pass
     if deterministic:
         torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def compute_deidentified_subject_hash(
+    subject_info: Mapping[str, Any] | None,
+    fallback_id: str | None = None,
+) -> str | None:
+    """
+    Compute a strictly de-identified SHA-256 subject alias (`ANON_<10hex>`) from EDF header
+    `subject_info` using the strict anti-collision guard: requires BOTH non-numeric name fields
+    OR (a non-numeric name field + birthday). Never returns or logs raw PII.
+    """
+    si = subject_info or {}
+    fn_raw = str(si.get("first_name", "") or "").strip().lower()
+    ln_raw = str(si.get("last_name", "") or "").strip().lower()
+    bday = si.get("birthday")
+    fn_ok = fn_raw not in _GENERIC_SUBJECT_TOKENS and len(fn_raw) >= 3 and not any(c.isdigit() for c in fn_raw)
+    ln_ok = ln_raw not in _GENERIC_SUBJECT_TOKENS and len(ln_raw) >= 3 and not any(c.isdigit() for c in ln_raw)
+    if (fn_ok and ln_ok) or ((fn_ok or ln_ok) and bday is not None):
+        tok = "|".join(
+            str(si.get(k, "") or "").strip().lower()
+            for k in ("first_name", "last_name", "his_id", "birthday", "sex")
+        )
+        return "ANON_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10]
+    return fallback_id
 
 
 def configure_logging(
@@ -85,7 +119,8 @@ def deduplicate_edf_paths(paths_or_dir: str | Sequence[str]) -> list[str]:
 
     unique: dict[str, str] = {}
     for path in candidates:
-        key = os.path.abspath(path).lower()
+        real = os.path.realpath(path)
+        key = os.path.normcase(real)
         if key not in unique:
             unique[key] = os.path.abspath(path)
     return sorted(unique.values(), key=lambda p: os.path.basename(p).lower())

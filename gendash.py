@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import os
+import re
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -13,7 +15,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from scipy.signal import butter, filtfilt, hilbert
+from scipy.signal import butter, hilbert, sosfiltfilt
 import streamlit as st
 
 from sspe_core.biophysics import (
@@ -354,11 +356,11 @@ def load_grammar(
 
 @st.cache_data(show_spinner=False)
 def load_grammar_extras(path: str = DEFAULT_GRAMMAR_NPZ) -> dict[str, Any]:
-    """Load optional PAC comodulogram and FOOOF 1/f spectral decomposition arrays if present."""
+    """Load optional PAC comodulogram, FOOOF 1/f spectral decomposition, and Delta wPLI archetypes."""
     if not os.path.isfile(path):
         return {}
     extras: dict[str, Any] = {}
-    with np.load(path) as grammar:
+    with np.load(path, allow_pickle=False) as grammar:
         for key in (
             "pac_phase_freqs",
             "pac_amp_freqs",
@@ -368,9 +370,14 @@ def load_grammar_extras(path: str = DEFAULT_GRAMMAR_NPZ) -> dict[str, Any]:
             "psd_median_db",
             "psd_aperiodic_db",
             "psd_aperiodic_exponent",
+            "delta_wpli_components",
         ):
             if key in grammar.files:
                 extras[key] = np.asarray(grammar[key], dtype=np.float32)
+        if "delta_wpli_archetypes" in grammar.files:
+            extras["delta_wpli_archetypes"] = [
+                str(x) for x in np.asarray(grammar["delta_wpli_archetypes"]).ravel().tolist()
+            ]
     return extras
 
 
@@ -405,22 +412,40 @@ def load_xai_model_cached(weights_path: str | None = None) -> tuple[Any, dict[st
     return model, meta
 
 
+def _signal_config_from_meta(meta: Mapping[str, Any] | None, montage_override: str | None = None) -> SignalConfig:
+    """Build a SignalConfig honoring checkpoint `preprocessing_config` with optional montage override."""
+    pre = dict((meta or {}).get("preprocessing_config") or {})
+    kwargs: dict[str, Any] = {}
+    for field_name in (
+        "fs", "lowcut_hz", "highcut_hz", "notch_hz", "window_sec", "step_sec",
+        "broken_channel_uv", "flat_channel_std_uv", "montage_mode",
+    ):
+        if field_name in pre and pre[field_name] is not None:
+            kwargs[field_name] = pre[field_name]
+    if montage_override is not None:
+        kwargs["montage_mode"] = str(montage_override)
+    return SignalConfig(**kwargs)
+
+
 @st.cache_resource(show_spinner=False)
 def get_inference_engine_cached(
     weights_path: str | None = None,
 ) -> tuple[InferenceEngine | None, dict[str, Any] | None]:
-    """Initialize and cache InferenceEngine (OpenVINO GPU/NPU/CPU with PyTorch fallback)."""
+    """Initialize and cache an isolated InferenceEngine (separate model instance from XAI)."""
     resolved = resolve_default_weights_path(weights_path)
-    model, meta = load_xai_model_cached(resolved)
+    if not os.path.isfile(resolved):
+        return None, None
+    model, meta = load_checkpoint(resolved, device="cpu", for_inference=True)
     if model is None or meta is None:
         return None, None
     cal = meta.get("calibration", {}) or {}
     temp = float(cal.get("temperature", 1.0))
     class_bias = cal.get("class_bias")
+    sig_cfg = _signal_config_from_meta(meta)
     engine = InferenceEngine(
         model=model,
-        inference_cfg=InferenceConfig(),
-        signal_cfg=SignalConfig(),
+        inference_cfg=InferenceConfig(threshold=float(cal.get("optimal_threshold", 0.50))),
+        signal_cfg=sig_cfg,
         cache_dir="./npu_cache",
         temperature=temp,
         class_bias=class_bias,
@@ -535,8 +560,11 @@ def _clinical_range(series: Any, metric: str) -> list[float]:
 
     if metric == "Suppression_Ratio_SR":
         return [0.0, 100.0]
-    if metric in ("CWT_Delta_PLV", "Bilateral_Synchrony_BSI", "Relative_Delta_Ratio", "Spectral_Entropy"):
+    if metric in ("CWT_Delta_PLV", "Relative_Delta_Ratio", "Spectral_Entropy"):
         return [0.0, 1.0]
+    if metric == "Bilateral_Synchrony_BSI":
+        has_neg = vals.size > 0 and float(np.min(vals)) < 0.0
+        return [-1.0 if has_neg else 0.0, 1.0]
     if metric == "Template_Similarity":
         has_neg = vals.size > 0 and float(np.min(vals)) < 0.0
         return [-1.0 if has_neg else 0.0, 1.0]
@@ -645,13 +673,14 @@ def _render_stacked_eeg_traces(
     cal_uv = 500.0 if med_p98 >= 250.0 else 200.0
     bar_h = cal_uv * float(gain)
     if bar_h > 1.85 * spacing:
-        for cand_uv in (200.0, 100.0, 50.0):
+        for cand_uv in (200.0, 100.0, 50.0, 20.0):
             if cand_uv * float(gain) <= 1.85 * spacing:
                 cal_uv = cand_uv
                 bar_h = cand_uv * float(gain)
                 break
         else:
-            bar_h = min(bar_h, 1.85 * spacing)
+            cal_uv = max(5.0, round((1.85 * spacing) / max(float(gain), 1e-6) / 5.0) * 5.0)
+            bar_h = cal_uv * float(gain)
 
     x_end = t1 - 0.03 * span_t
     x_start = x_end - bar_dur
@@ -685,22 +714,23 @@ def _render_stacked_eeg_traces(
 
 @st.cache_data(show_spinner=False)
 def build_pacmap_figure(df: pd.DataFrame) -> go.Figure:
-    """Build cached Tab 1 PaCMAP + GMM density figure with selection custom_data."""
-    if df.empty:
+    """Build cached Tab 1 PaCMAP + GMM density figure (3 cluster traces, WebGL for large cohorts)."""
+    if df.empty or "Latent_X" not in df.columns or "Latent_Y" not in df.columns:
         fig = go.Figure()
-        fig.update_layout(title="PacMAP Global/Local Manifold (No Data)", height=460)
+        fig.update_layout(title="PaCMAP Global/Local Manifold (No Data)", height=460)
         return fig
+    render_mode = "webgl" if len(df) > 5000 else "svg"
     fig = px.scatter(
         df,
         x="Latent_X",
         y="Latent_Y",
         color="Morphology_Cluster",
-        symbol="Patient_ID",
-        title="PacMAP Global/Local Manifold (with GMM Density)",
-        hover_data=["Patient_ID", "Burst_ID", "Peak_to_Peak_uV", "Periodicity_Index_PI"],
-        custom_data=["Burst_ID", "Patient_ID"],
+        title="PaCMAP Global/Local Manifold (with GMM Density)",
+        hover_data=[c for c in ("Patient_ID", "Burst_ID", "Peak_to_Peak_uV", "Periodicity_Index_PI") if c in df.columns],
+        custom_data=[c for c in ("Burst_ID", "Patient_ID") if c in df.columns],
         color_discrete_map=CLUSTER_COLOR_MAP,
         category_orders={"Morphology_Cluster": list(CLUSTER_ORDER)},
+        render_mode=render_mode,
     )
     fig_density = px.density_contour(
         df,
@@ -711,7 +741,10 @@ def build_pacmap_figure(df: pd.DataFrame) -> go.Figure:
         category_orders={"Morphology_Cluster": list(CLUSTER_ORDER)},
     )
     fig_density.update_traces(showlegend=False)
-    _style_marker_traces(fig, size=8, opacity=0.75, line=dict(width=1, color="DarkSlateGrey"))
+    fig.update_traces(
+        marker=dict(size=6 if len(df) > 5000 else 8, opacity=0.72, line=dict(width=0.5, color="DarkSlateGrey")),
+        selector=dict(mode="markers"),
+    )
     fig.add_traces(fig_density.data)
     fig.update_layout(
         clickmode="event+select",
@@ -1431,7 +1464,7 @@ def compute_connectivity_matrix(
             else erp_window[None, :, :]
         )
         nyq = float(fs) / 2.0
-        b, a = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", analog=False)
+        sos = butter(4, [1.0 / nyq, 4.0 / nyq], btype="band", output="sos")
         tri_r, tri_c = np.triu_indices(len(active_idx), k=1)
         pair_wpli = np.zeros(len(tri_r), dtype=np.float64)
         valid_bursts = 0
@@ -1440,7 +1473,7 @@ def compute_connectivity_matrix(
             sub_burst = burst[active_idx].astype(np.float64)
             if np.any(np.std(sub_burst, axis=1) < 1e-8):
                 continue
-            delta_sig = filtfilt(b, a, sub_burst, axis=1)
+            delta_sig = sosfiltfilt(sos, sub_burst, axis=1)
             analytic = hilbert(delta_sig, axis=1)
             im_cross = np.imag(analytic[tri_r] * np.conj(analytic[tri_c]))
             num = np.abs(np.mean(im_cross, axis=1))
@@ -1558,14 +1591,35 @@ def build_connectivity_heatmap_figure(conn_mat: np.ndarray, method_label: str) -
     return fig
 
 
-def compute_patient_staging_summary(patient_data: pd.DataFrame) -> dict[str, Any]:
-    """Compute unified Jabbour staging and PI (120*CoV) matching `compneuro.py` 100%."""
+def compute_patient_staging_summary(
+    patient_data: pd.DataFrame,
+    verdict: str | None = None,
+) -> dict[str, Any]:
+    """Compute unified Jabbour staging and PI (120*CoV), gated safely on SSPE applicability."""
     n = len(patient_data)
-    med_amp = float(patient_data["Peak_to_Peak_uV"].median()) if n > 0 else 0.0
-    ibi_series = patient_data["Rolling_Median_IBI_s"].dropna() if n > 0 else pd.Series(dtype=float)
+    non_sspe = verdict is not None and verdict not in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE")
+    if n == 0 or non_sspe:
+        return {
+            "stage": "Not Applicable (Non-SSPE / No Confirmed Bursts)",
+            "stage_code": "N/A",
+            "rule_scores": {s: 0.0 for s in JABBOUR_STAGES},
+            "normalized_weights": {s: 0.0 for s in JABBOUR_STAGES},
+            "med_amp": float(patient_data["Peak_to_Peak_uV"].median()) if n > 0 and "Peak_to_Peak_uV" in patient_data.columns else 0.0,
+            "med_ibi": 0.0,
+            "med_sr": float(patient_data["Suppression_Ratio_SR"].median()) if n > 0 and "Suppression_Ratio_SR" in patient_data.columns else 0.0,
+            "med_cv": 1.0,
+            "pi": 0.0,
+            "bg": 1.0,
+            "paz_rate": 0.0,
+            "hmm_stage": "Not Applicable",
+            "hmm_posterior": {},
+            "applicable": False,
+        }
+    med_amp = float(patient_data["Peak_to_Peak_uV"].median())
+    ibi_series = patient_data["Rolling_Median_IBI_s"].dropna()
     med_ibi = float(ibi_series.median()) if len(ibi_series) > 0 else None
-    med_sr = float(patient_data["Suppression_Ratio_SR"].median()) if n > 0 else 0.0
-    paz_rate = float(patient_data["PAZ_Warning"].mean() * 100.0) if n > 0 else 0.0
+    med_sr = float(patient_data["Suppression_Ratio_SR"].median())
+    paz_rate = float(patient_data["PAZ_Warning"].mean() * 100.0)
 
     if "IBI_Periodicity_CoV" in patient_data.columns and n > 3:
         med_cv = float(patient_data["IBI_Periodicity_CoV"].median())
@@ -1573,7 +1627,7 @@ def compute_patient_staging_summary(patient_data: pd.DataFrame) -> dict[str, Any
         med_cv = 1.0
 
     pi = float(compute_periodicity_index(med_cv, multiplier=120.0, is_cov=True))
-    if "Background_Index" in patient_data.columns and n > 0:
+    if "Background_Index" in patient_data.columns:
         bg = float(patient_data["Background_Index"].median())
     else:
         bg = float(np.clip(1.0 - (med_sr / 100.0), 0.0, 1.0))
@@ -1593,7 +1647,7 @@ def compute_patient_staging_summary(patient_data: pd.DataFrame) -> dict[str, Any
         if "HMM_Smoothed_Stage" in patient_data.columns
         else "HMM_Morphology_Cluster"
     )
-    if n > 0 and hmm_col in patient_data.columns:
+    if hmm_col in patient_data.columns and not patient_data[hmm_col].dropna().empty:
         counts = patient_data[hmm_col].value_counts(normalize=True).to_dict()
         hmm_mode = str(patient_data[hmm_col].mode().iloc[0])
     else:
@@ -1611,6 +1665,7 @@ def compute_patient_staging_summary(patient_data: pd.DataFrame) -> dict[str, Any
             "paz_rate": paz_rate,
             "hmm_stage": hmm_mode,
             "hmm_posterior": counts,
+            "applicable": True,
         }
     )
     return res
@@ -1703,7 +1758,12 @@ def compute_patient_differential_summary(
     if "Recording_Stereotypy_R" in work.columns:
         r_vals = pd.to_numeric(work["Recording_Stereotypy_R"], errors="coerce").dropna()
         if not r_vals.empty:
-            res["recording_stereotypy_r"] = float(r_vals.median())
+            r_med = float(r_vals.median())
+            res["recording_stereotypy_r"] = r_med
+            mean_p_s = float(res.get("mean_p_sspe", pd.to_numeric(work["P_SSPE"], errors="coerce").fillna(0.5).mean()))
+            macro_m = float(res.get("macro_periodicity_median", 0.0))
+            fast_m = float(res.get("fast_rhythmicity_median", 0.0))
+            res["sspe_score"] = float(0.45 * mean_p_s + 0.35 * max(r_med, 0.0) + 0.20 * macro_m - 0.30 * fast_m)
 
     p_sspe = float(pd.to_numeric(work["P_SSPE"], errors="coerce").fillna(0.5).mean())
     p_non = float(
@@ -1728,6 +1788,50 @@ def compute_patient_differential_summary(
     return res
 
 
+@st.cache_data(show_spinner=False)
+def _cached_patient_differential_summary(
+    patient_data: pd.DataFrame,
+    _store: WaveformStore | None,
+    store_id: str,
+    patient_id: str,
+) -> dict[str, Any]:
+    del store_id
+    return compute_patient_differential_summary(patient_data, _store, patient_id)
+
+
+def _extract_differential_posteriors(diff_res: Mapping[str, Any]) -> tuple[float, float, float, float]:
+    """Return normalized 4-class posteriors, preferring recording-wide means on 0-burst / non-SSPE cases."""
+    verdict = str(diff_res.get("verdict", "NORMAL_OR_NONSPECIFIC"))
+    n_cand = int(diff_res.get("n_candidates", 0))
+    has_win = any(
+        diff_res.get(k) is not None
+        for k in ("window_mean_p_sspe", "window_mean_p_non_sspe", "window_mean_p_artifact", "window_mean_p_background")
+    )
+    use_win = has_win and (n_cand == 0 or verdict not in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE"))
+    if use_win:
+        raw = [
+            float(diff_res.get("window_mean_p_sspe", diff_res.get("p_sspe", 0.0)) or 0.0),
+            float(diff_res.get("window_mean_p_non_sspe", diff_res.get("p_non_sspe", 0.0)) or 0.0),
+            float(diff_res.get("window_mean_p_artifact", diff_res.get("p_artifact", 0.0)) or 0.0),
+            float(diff_res.get("window_mean_p_background", diff_res.get("p_background", 0.0)) or 0.0),
+        ]
+    else:
+        raw = [
+            float(diff_res.get("p_sspe", diff_res.get("mean_p_sspe", diff_res.get("window_mean_p_sspe", 0.0))) or 0.0),
+            float(diff_res.get("p_non_sspe", diff_res.get("mean_p_non_sspe", diff_res.get("window_mean_p_non_sspe", 0.0))) or 0.0),
+            float(diff_res.get("p_artifact", diff_res.get("mean_p_artifact", diff_res.get("window_mean_p_artifact", 0.0))) or 0.0),
+            float(diff_res.get("p_background", diff_res.get("window_mean_p_background", 0.0)) or 0.0),
+        ]
+    arr = np.nan_to_num(np.asarray(raw, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    arr = np.clip(arr, 0.0, 1.0)
+    s = float(np.sum(arr))
+    if s > 1e-9:
+        arr = arr / s
+    else:
+        arr = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    return float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+
+
 def build_differential_posterior_figure(diff_res: Mapping[str, Any]) -> go.Figure:
     """Build 4-class posterior breakdown bar chart (SSPE vs Non-SSPE Neuro vs Artifact vs Background)."""
     labels = [
@@ -1736,12 +1840,8 @@ def build_differential_posterior_figure(diff_res: Mapping[str, Any]) -> go.Figur
         "P(Artifact)",
         "P(Background)",
     ]
-    vals = [
-        float(diff_res.get("p_sspe", diff_res.get("mean_p_sspe", diff_res.get("window_mean_p_sspe", 0.0)))) * 100.0,
-        float(diff_res.get("p_non_sspe", diff_res.get("mean_p_non_sspe", diff_res.get("window_mean_p_non_sspe", 0.0)))) * 100.0,
-        float(diff_res.get("p_artifact", diff_res.get("mean_p_artifact", diff_res.get("window_mean_p_artifact", 0.0)))) * 100.0,
-        float(diff_res.get("p_background", diff_res.get("window_mean_p_background", 0.0))) * 100.0,
-    ]
+    p_s, p_n, p_a, p_b = _extract_differential_posteriors(diff_res)
+    vals = [p_s * 100.0, p_n * 100.0, p_a * 100.0, p_b * 100.0]
     colors = ["#0f4c81", "#dc2626", "#d97706", "#64748b"]
     fig = go.Figure(
         data=go.Bar(
@@ -1778,17 +1878,22 @@ def render_differential_verdict_panel(diff_res: Mapping[str, Any]) -> None:
     macro_m = float(diff_res.get("macro_periodicity_median", 0.0))
     fast_m = float(diff_res.get("fast_rhythmicity_median", 0.0))
 
+    esc_label = html.escape(label)
+    esc_verdict = html.escape(verdict)
+    esc_desc = html.escape(desc)
+    esc_color = html.escape(color_hex, quote=True)
+
     dc1, dc2 = st.columns([1.0, 1.3])
     with dc1:
         st.markdown(
             f"""
-            <div style="border:1px solid {color_hex};border-left:6px solid {color_hex};
+            <div style="border:1px solid {esc_color};border-left:6px solid {esc_color};
                         border-radius:8px;padding:12px 14px;background:rgba(15,23,42,0.03);">
-              <div style="display:inline-block;background:{color_hex};color:#ffffff;
+              <div style="display:inline-block;background:{esc_color};color:#ffffff;
                           padding:4px 12px;border-radius:999px;font-weight:700;font-size:13px;">
-                {label} ({verdict})
+                {esc_label} ({esc_verdict})
               </div>
-              <p style="margin:10px 0 6px 0;font-size:13px;">{desc}</p>
+              <p style="margin:10px 0 6px 0;font-size:13px;">{esc_desc}</p>
               <div style="font-size:12.5px;line-height:1.6;">
                 <strong>Stereotypy (r):</strong> {stereo_r:.3f} &nbsp;|&nbsp;
                 <strong>SSPE Score:</strong> {sspe_sc:.2f} &nbsp;|&nbsp;
@@ -1903,8 +2008,22 @@ def build_decay_manifold_figure(df_ibi: pd.DataFrame, log_amp: bool = False) -> 
 
 @st.cache_data(show_spinner=False)
 def build_radar_figure(df: pd.DataFrame) -> go.Figure:
-    """Build cached 8-axis radar normalized by robust 5th–95th percentiles."""
-    avail_features = [f for f in _RADAR_FEATURES if f in df.columns]
+    """Build cached 8-axis radar normalized by robust 5th–95th percentiles (prefers unbiased pooled PAC & 1/f)."""
+    use_pooled = (
+        "PAC_Patient_Pooled_MI" in df.columns
+        and float(pd.to_numeric(df["PAC_Patient_Pooled_MI"], errors="coerce").abs().max()) > 1e-9
+    )
+    use_1f = (
+        "Aperiodic_1f_Exponent" in df.columns
+        and float(pd.to_numeric(df["Aperiodic_1f_Exponent"], errors="coerce").abs().max()) > 1e-9
+    )
+    cand_features = [
+        ("PAC_Patient_Pooled_MI" if (f == "PAC_Modulation_Index" and use_pooled) else f)
+        for f in _RADAR_FEATURES
+    ]
+    if use_1f and "Aperiodic_1f_Exponent" not in cand_features:
+        cand_features.append("Aperiodic_1f_Exponent")
+    avail_features = [f for f in cand_features if f in df.columns]
     if df.empty or not avail_features:
         fig = go.Figure()
         fig.update_layout(title="Multi-Dimensional Biomarker Radar (No Data)", height=450)
@@ -2155,13 +2274,16 @@ def compute_wpli_archetypes_cached(
     _store: WaveformStore | None,
     store_id: str,
     df: pd.DataFrame,
+    grammar_archetypes: tuple[str, ...] = (),
     max_bursts: int = 48,
 ) -> dict[str, Any]:
-    """Lazily sample bursts across clusters to resolve dynamic Delta wPLI NMF archetype names."""
+    """Resolve cohort-exact Delta wPLI NMF archetype names (preferring persisted universal_sspe_grammar.npz)."""
     del store_id
     fallback_names = [f"Delta Connectivity (A{k + 1})" for k in range(4)]
+    if grammar_archetypes and len(grammar_archetypes) >= 4:
+        return {"archetype_names": list(grammar_archetypes[:4]), "converged": True, "source": "grammar_npz"}
     if _store is None or df.empty or "Burst_ID" not in df.columns:
-        return {"archetype_names": fallback_names, "converged": False}
+        return {"archetype_names": fallback_names, "converged": False, "source": "fallback"}
 
     # Pick highest-confidence bursts evenly across clusters
     sampled_rows = []
@@ -2197,7 +2319,7 @@ def compute_wpli_archetypes_cached(
 
 @st.cache_data(show_spinner=False)
 def build_pac_entropy_figure(df: pd.DataFrame) -> go.Figure:
-    if df.empty:
+    if df.empty or "Sample_Entropy_Cz" not in df.columns:
         fig = go.Figure()
         fig.update_layout(title="Thalamocortical Loop Collapse (No Data)", height=440)
         return fig
@@ -2207,7 +2329,11 @@ def build_pac_entropy_figure(df: pd.DataFrame) -> go.Figure:
         "PAC_Patient_Pooled_MI" in plot_df.columns
         and float(pd.to_numeric(plot_df["PAC_Patient_Pooled_MI"], errors="coerce").abs().max()) > 1e-9
     )
-    pac_col = "PAC_Patient_Pooled_MI" if use_pooled else "PAC_Modulation_Index"
+    pac_col = "PAC_Patient_Pooled_MI" if use_pooled else ("PAC_Modulation_Index" if "PAC_Modulation_Index" in plot_df.columns else None)
+    if pac_col is None:
+        fig = go.Figure()
+        fig.update_layout(title="Thalamocortical Loop Collapse (No PAC Data)", height=440)
+        return fig
     pac_label = "Patient-Pooled Tort PAC MI (Unbiased)" if use_pooled else "PAC Modulation Index"
     fig = px.scatter(
         plot_df,
@@ -2318,7 +2444,7 @@ def build_aperiodic_psd_figure(grammar_extras: Mapping[str, Any]) -> go.Figure |
 
 @st.cache_data(show_spinner=False)
 def build_eigenburst_scatter_figure(df: pd.DataFrame) -> go.Figure:
-    if df.empty:
+    if df.empty or "Eigenburst_PC1" not in df.columns or "Eigenburst_PC2" not in df.columns:
         fig = go.Figure()
         fig.update_layout(title="Eigenburst Decomposition (No Data)", height=440)
         return fig
@@ -2374,13 +2500,18 @@ def build_correlation_heatmap_figure(
     df: pd.DataFrame,
     archetype_names: tuple[str, ...],
 ) -> go.Figure:
+    use_pooled = (
+        "PAC_Patient_Pooled_MI" in df.columns
+        and float(pd.to_numeric(df["PAC_Patient_Pooled_MI"], errors="coerce").abs().max()) > 1e-9
+    )
     base_cols = [
         "Peak_to_Peak_uV",
         "Rolling_Median_IBI_s",
         "Suppression_Ratio_SR",
         "CWT_Delta_PLV",
         "Periodicity_Index_PI",
-        "PAC_Modulation_Index",
+        "Aperiodic_1f_Exponent",
+        "PAC_Patient_Pooled_MI" if use_pooled else "PAC_Modulation_Index",
         "Sample_Entropy_Cz",
         "Template_Similarity",
         "Delta_Connectivity_A1",
@@ -2455,7 +2586,13 @@ def build_hitl_eeg_figure(
         display_names = list(ch_names)
 
     muted_set = set(muted_channels)
-    keep_idx = [i for i, name in enumerate(display_names) if name not in muted_set]
+    if bipolar:
+        keep_idx = [
+            i for i, name in enumerate(display_names)
+            if name not in muted_set and not any(tok in muted_set for tok in name.split("-"))
+        ]
+    else:
+        keep_idx = [i for i, name in enumerate(display_names) if name not in muted_set]
     if not keep_idx:
         keep_idx = list(range(len(display_names)))
 
@@ -2521,8 +2658,8 @@ def build_bids_events_tsv(
             trial_type = str(dec["label"])
             reviewed = "yes"
         else:
-            onset = max(0.0, ts - 0.5)
             duration = max(0.5, width)
+            onset = max(0.0, ts - 0.5 * duration)
             trial_type = "SSPE"
             reviewed = "no"
 
@@ -2551,7 +2688,7 @@ def run_single_edf_inference(
     cohort_models: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Run full Wave 4 (14D/4-class) inference + differential verification on a single `.edf`."""
-    sig_cfg = SignalConfig(montage_mode=montage)
+    sig_cfg = _signal_config_from_meta(ckpt_meta, montage_override=montage)
     inf_cfg = InferenceConfig(threshold=float(threshold))
 
     data_uv, meta = load_and_preprocess_edf(
@@ -2654,8 +2791,17 @@ def run_single_edf_inference(
             all_window_probs=all_window_probs,
             context_summaries=context_summaries,
         )
-        if all_window_probs is not None and all_window_probs.shape[0] > 0 and all_window_probs.shape[1] >= 3:
-            diff_empty["p_background"] = float(np.mean(all_window_probs[:, 2]))
+        if all_window_probs is not None and all_window_probs.shape[0] > 0:
+            wm = np.mean(all_window_probs, axis=0)
+            diff_empty["window_mean_p_sspe"] = float(wm[0]) if wm.size >= 1 else 0.0
+            diff_empty["window_mean_p_artifact"] = float(wm[1]) if wm.size >= 2 else 0.0
+            diff_empty["window_mean_p_background"] = float(wm[2]) if wm.size >= 3 else 0.0
+            diff_empty["window_mean_p_non_sspe"] = float(wm[3]) if wm.size >= 4 else 0.0
+            p_s, p_n, p_a, p_b = _extract_differential_posteriors(diff_empty)
+            diff_empty["p_sspe"] = p_s
+            diff_empty["p_non_sspe"] = p_n
+            diff_empty["p_artifact"] = p_a
+            diff_empty["p_background"] = p_b
         return {
             "meta": meta,
             "df": pd.DataFrame(),
@@ -2725,29 +2871,58 @@ def run_single_edf_inference(
         all_window_probs=all_window_probs,
         context_summaries=context_summaries,
     )
-    diff_res["p_sspe"] = float(pat_df["P_SSPE"].mean())
-    diff_res["p_non_sspe"] = float(pat_df["P_NonSSPE_Neuro"].mean())
-    diff_res["p_artifact"] = float(pat_df["P_Artifact"].mean())
-    diff_res["p_background"] = float(pat_df["P_Background"].mean())
+    if all_window_probs is not None and all_window_probs.shape[0] > 0:
+        wm = np.mean(all_window_probs, axis=0)
+        diff_res["window_mean_p_sspe"] = float(wm[0]) if wm.size >= 1 else 0.0
+        diff_res["window_mean_p_artifact"] = float(wm[1]) if wm.size >= 2 else 0.0
+        diff_res["window_mean_p_background"] = float(wm[2]) if wm.size >= 3 else 0.0
+        diff_res["window_mean_p_non_sspe"] = float(wm[3]) if wm.size >= 4 else 0.0
+    if str(diff_res.get("verdict")) in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE"):
+        diff_res["p_sspe"] = float(pat_df["P_SSPE"].mean())
+        diff_res["p_non_sspe"] = float(pat_df["P_NonSSPE_Neuro"].mean())
+        diff_res["p_artifact"] = float(pat_df["P_Artifact"].mean())
+        diff_res["p_background"] = float(pat_df["P_Background"].mean())
+    else:
+        p_s, p_n, p_a, p_b = _extract_differential_posteriors(diff_res)
+        diff_res["p_sspe"] = p_s
+        diff_res["p_non_sspe"] = p_n
+        diff_res["p_artifact"] = p_a
+        diff_res["p_background"] = p_b
     pat_df["Recording_Differential_Verdict"] = str(diff_res["verdict"])
     pat_df["Recording_Stereotypy_R"] = float(diff_res["recording_stereotypy_r"])
     latent_mat = np.stack(latents_list, axis=0).astype(np.float32)
 
     # Optional projection onto fitted reference decay manifold (`cohort_models.joblib`)
+    # Impute missing cross-patient columns with neutral cohort mean (z = 0) and keep mutations atomic.
     projected_with_models = False
-    if cohort_models is not None and len(pat_df) > 0:
+    if (
+        cohort_models is not None
+        and len(pat_df) > 0
+        and str(diff_res.get("verdict")) in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE")
+    ):
         try:
             phys_cols = list(cohort_models["phys_cols"])
             log10_cols = set(cohort_models.get("log10_cols", []))
-            for c in phys_cols:
-                if c not in pat_df.columns:
-                    pat_df[c] = 0.0
-            raw_phys = pat_df[phys_cols].to_numpy(dtype=np.float32, copy=True)
+            p1_arr = np.asarray(cohort_models["p1"], dtype=np.float64)
+            p99_arr = np.asarray(cohort_models["p99_5"], dtype=np.float64)
+            p_mean = np.asarray(cohort_models["phys_mean"], dtype=np.float64)
+            p_std = np.where(np.asarray(cohort_models["phys_std"], dtype=np.float64) > 1e-9, cohort_models["phys_std"], 1.0)
+
+            phys_scaled = np.zeros((len(pat_df), len(phys_cols)), dtype=np.float64)
             for c_i, c in enumerate(phys_cols):
-                if c in log10_cols:
-                    raw_phys[:, c_i] = np.log10(np.maximum(raw_phys[:, c_i], 1e-3))
-            clipped = np.clip(raw_phys, cohort_models["p1"], cohort_models["p99_5"])
-            phys_scaled = (clipped - cohort_models["phys_mean"]) / cohort_models["phys_std"]
+                if c in pat_df.columns:
+                    col_vals = pd.to_numeric(pat_df[c], errors="coerce").to_numpy(dtype=np.float64, copy=True)
+                    nan_mask = ~np.isfinite(col_vals)
+                    if c in log10_cols:
+                        col_vals = np.log10(np.maximum(np.where(nan_mask, 1.0, col_vals), 1e-3))
+                    clipped = np.clip(col_vals, p1_arr[c_i], p99_arr[c_i])
+                    z_col = (clipped - p_mean[c_i]) / p_std[c_i]
+                    z_col[nan_mask] = 0.0
+                    phys_scaled[:, c_i] = z_col
+                else:
+                    # Missing cross-patient feature -> neutral cohort mean (z = 0.0)
+                    phys_scaled[:, c_i] = 0.0
+
             lat_comp = cohort_models["pca_latent"].transform(latent_mat)
             fused = np.hstack((lat_comp, phys_scaled * cohort_models["staging_weights"])).astype(
                 np.float64
@@ -2755,25 +2930,35 @@ def run_single_edf_inference(
             raw_lbls = cohort_models["gmm"].predict(fused)
             rank_map = cohort_models["rank_map"]
             c_order = cohort_models.get("cluster_order", list(CLUSTER_ORDER))
-            pat_df["Ordinal_Rank"] = [int(rank_map.get(int(r), 1)) for r in raw_lbls]
-            pat_df["Morphology_Cluster"] = [
-                c_order[min(r, len(c_order) - 1)] for r in pat_df["Ordinal_Rank"]
-            ]
+            ord_ranks = [int(rank_map.get(int(r), 1)) for r in raw_lbls]
+            morph_clusters = [c_order[min(r, len(c_order) - 1)] for r in ord_ranks]
+
             if cohort_models.get("hmm") is not None:
                 _, hmm_states = cohort_models["hmm"].decode(fused, algorithm="viterbi")
-                pat_df["HMM_Ordinal_Rank"] = hmm_states
-                pat_df["HMM_Morphology_Cluster"] = [
-                    c_order[min(int(r), len(c_order) - 1)] for r in hmm_states
-                ]
+                hmm_ranks = [int(r) for r in hmm_states]
+                hmm_clusters = [c_order[min(int(r), len(c_order) - 1)] for r in hmm_ranks]
             else:
-                pat_df["HMM_Morphology_Cluster"] = pat_df["Morphology_Cluster"]
+                hmm_ranks = None
+                hmm_clusters = list(morph_clusters)
 
-            pac_model = cohort_models.get("pacmap_model")
-            if pac_model is not None and hasattr(pac_model, "transform"):
-                lat2d = pac_model.transform(fused)
-                pat_df["Latent_X"] = lat2d[:, 0]
-                pat_df["Latent_Y"] = lat2d[:, 1]
+            # Commit GMM/HMM assignments atomically
+            pat_df["Ordinal_Rank"] = ord_ranks
+            pat_df["Morphology_Cluster"] = morph_clusters
+            if hmm_ranks is not None:
+                pat_df["HMM_Ordinal_Rank"] = hmm_ranks
+            pat_df["HMM_Morphology_Cluster"] = hmm_clusters
             projected_with_models = True
+
+            # PaCMAP transform requires cached training basis; guard separately so GMM/HMM stay intact
+            pac_model = cohort_models.get("pacmap_model")
+            pac_basis = cohort_models.get("pacmap_basis")
+            if pac_model is not None and hasattr(pac_model, "transform") and pac_basis is not None:
+                try:
+                    lat2d = pac_model.transform(fused, basis=pac_basis)
+                    pat_df["Latent_X"] = lat2d[:, 0]
+                    pat_df["Latent_Y"] = lat2d[:, 1]
+                except Exception:
+                    pass
         except Exception:
             projected_with_models = False
 
@@ -3036,13 +3221,17 @@ def render_hitl_inspector_fragment(
             key=f"hitl_onset_{selected_bid}",
         )
     with c_dur:
+        max_dur = max(0.30, min(4.0, round(8.0 - float(onset_rel), 2)))
+        dur_key = f"hitl_dur_{selected_bid}"
+        if dur_key in st.session_state and float(st.session_state[dur_key]) > max_dur:
+            st.session_state[dur_key] = max_dur
         duration_s = st.slider(
             "Trim Event Duration (s)",
             min_value=0.25,
-            max_value=4.0,
-            value=min(2.0, 8.0 - onset_rel),
+            max_value=max_dur,
+            value=min(2.0, max_dur),
             step=0.05,
-            key=f"hitl_dur_{selected_bid}",
+            key=dur_key,
         )
 
     fig_hitl = build_hitl_eeg_figure(
@@ -3122,17 +3311,32 @@ def main() -> None:
 
     st.title("🧠 SSPE Diagnostics & Biophysical Sub-Typing")
     st.markdown(
-        "Automated clinical dashboard integrating FiLM-Conformer AI clustering, "
+        "Automated clinical dashboard integrating Multi-Scale CNN + FiLM-Gated Transformer AI clustering, "
         "explainable neuroimaging, and raw-EEG biophysical analysis."
     )
 
     try:
         df = load_data()
     except FileNotFoundError:
-        st.error("⚠️ 'sspe_cohort_analysis.csv' not found. Please run `compneuro.py` first.")
-        st.stop()
+        st.warning(
+            "⚠️ `sspe_cohort_analysis.csv` not found. Cohort tabs (1–7) require running `compneuro.py` first; "
+            "**Tab 8 (Live .EDF Inference)** remains fully operational below."
+        )
+        df = pd.DataFrame(
+            columns=[
+                "Burst_ID", "Patient_ID", "Timestamp_s", "AI_Confidence", "Peak_to_Peak_uV",
+                "Rolling_Median_IBI_s", "Inter_Burst_Interval_s", "IBI_Periodicity_CoV",
+                "Periodicity_Index_PI", "Suppression_Ratio_SR", "Background_Index",
+                "Bilateral_Synchrony_BSI", "CWT_Delta_PLV", "CWT_Suppression_dB",
+                "PAC_Modulation_Index", "PAC_Patient_Pooled_MI", "Sample_Entropy_Cz",
+                "Aperiodic_1f_Exponent", "PAZ_Warning", "Morphology_Cluster",
+                "HMM_Morphology_Cluster", "HMM_Smoothed_Stage", "Clinical_Jabbour_Stage",
+                "Latent_X", "Latent_Y",
+            ]
+        )
 
-    df_ibi = df[df["Rolling_Median_IBI_s"].notna() & (df["Rolling_Median_IBI_s"] > 0)]
+    has_cohort = not df.empty
+    df_ibi = df[df["Rolling_Median_IBI_s"].notna() & (df["Rolling_Median_IBI_s"] > 0)] if has_cohort else df.iloc[0:0].copy()
     store = get_waveform_store()
     store_id = store.path if store is not None else "none"
     canonical_template, _, explained_variance = load_grammar()
@@ -3141,22 +3345,27 @@ def main() -> None:
     # Sidebar: Surgeon's Console
     # --------------------------------------------------------------------------
     st.sidebar.header("Clinical Controls")
-    patient_list = sorted(df["Patient_ID"].unique())
+    patient_list = sorted(df["Patient_ID"].unique()) if has_cohort else []
 
-    if "target_patient_box" not in st.session_state:
-        st.session_state["target_patient_box"] = patient_list[0]
-    elif st.session_state["target_patient_box"] not in patient_list:
-        st.session_state["target_patient_box"] = patient_list[0]
+    if patient_list:
+        if "target_patient_box" not in st.session_state:
+            st.session_state["target_patient_box"] = patient_list[0]
+        elif st.session_state["target_patient_box"] not in patient_list:
+            st.session_state["target_patient_box"] = patient_list[0]
 
-    # Sync from Tab 1 interactive Plotly selection if requested
-    if st.session_state.get("pending_patient_jump") in patient_list:
-        st.session_state["target_patient_box"] = st.session_state.pop("pending_patient_jump")
+        # Sync from Tab 1 interactive Plotly selection if requested
+        if st.session_state.get("pending_patient_jump") in patient_list:
+            st.session_state["target_patient_box"] = st.session_state.pop("pending_patient_jump")
 
-    target_patient = st.sidebar.selectbox(
-        "Select Patient for Deep Analysis",
-        patient_list,
-        key="target_patient_box",
-    )
+        target_patient = st.sidebar.selectbox(
+            "Select Patient for Deep Analysis",
+            patient_list,
+            key="target_patient_box",
+        )
+    else:
+        target_patient = "NO_COHORT_LOADED"
+        st.sidebar.info("No cohort CSV loaded — use **Tab 8: Live .EDF Inference**.")
+
     burst_count = st.sidebar.slider(
         "Bursts to Average (ERP Extraction)",
         min_value=1,
@@ -3165,7 +3374,7 @@ def main() -> None:
         help="Averaging polarity-aligned bursts washes out background noise, revealing the true cortical dipole.",
     )
 
-    patient_data = df[df["Patient_ID"] == target_patient].copy()
+    patient_data = df[df["Patient_ID"] == target_patient].copy() if has_cohort else df.iloc[0:0].copy()
     dominant_cluster = (
         str(patient_data["Morphology_Cluster"].mode().iloc[0])
         if len(patient_data) > 0
@@ -3178,10 +3387,11 @@ def main() -> None:
 
     st.sidebar.markdown("---")
     st.sidebar.subheader("Cohort Distribution (GMM)")
-    dist = df["Morphology_Cluster"].value_counts(normalize=True) * 100.0
-    for cluster_name in CLUSTER_ORDER:
-        if cluster_name in dist.index:
-            st.sidebar.text(f"{cluster_name}: {dist[cluster_name]:.1f}%")
+    if has_cohort:
+        dist = df["Morphology_Cluster"].value_counts(normalize=True) * 100.0
+        for cluster_name in CLUSTER_ORDER:
+            if cluster_name in dist.index:
+                st.sidebar.text(f"{cluster_name}: {dist[cluster_name]:.1f}%")
     st.sidebar.markdown("---")
 
     st.sidebar.metric("Analyzed Bursts", len(patient_data))
@@ -3192,7 +3402,7 @@ def main() -> None:
     med_sr = float(patient_data["Suppression_Ratio_SR"].median()) if len(patient_data) > 0 else 0.0
     med_bsi = float(patient_data["Bilateral_Synchrony_BSI"].median()) if len(patient_data) > 0 else 0.0
     col_sb1.metric("Median SR", f"{med_sr:.1f}%", help="Suppression Ratio (Burnout Marker)")
-    col_sb2.metric("Median BSI", f"{med_bsi:.2f}", help="Bilateral Synchrony Index")
+    col_sb2.metric("Median BSI", f"{med_bsi:.2f}", help="Double-Banana Bilateral Synchrony Index")
 
     col_sb3, col_sb4 = st.sidebar.columns(2)
     med_plv = float(patient_data["CWT_Delta_PLV"].median()) if len(patient_data) > 0 else 0.0
@@ -3201,10 +3411,31 @@ def main() -> None:
     col_sb4.metric("CWT Drop", f"{med_drop:.1f} dB", help="Post-Burst ERSP Suppression Drop")
 
     col_sb5, col_sb6 = st.sidebar.columns(2)
-    med_pac = float(patient_data["PAC_Modulation_Index"].median()) if len(patient_data) > 0 else 0.0
+    use_sb_pooled_pac = (
+        len(patient_data) > 0
+        and "PAC_Patient_Pooled_MI" in patient_data.columns
+        and float(pd.to_numeric(patient_data["PAC_Patient_Pooled_MI"], errors="coerce").abs().max()) > 1e-9
+    )
+    med_pac = (
+        float(patient_data["PAC_Patient_Pooled_MI"].median())
+        if use_sb_pooled_pac
+        else (float(patient_data["PAC_Modulation_Index"].median()) if len(patient_data) > 0 else 0.0)
+    )
     med_se = float(patient_data["Sample_Entropy_Cz"].median()) if len(patient_data) > 0 else 0.0
-    col_sb5.metric("PAC Mod Index", f"{med_pac:.3f}", help="Thalamocortical Delta-Beta Coupling")
-    col_sb6.metric("Sample Entropy", f"{med_se:.2f}", help="Nonlinear Complexity")
+    col_sb5.metric(
+        "Pooled PAC MI" if use_sb_pooled_pac else "PAC Mod Index",
+        f"{med_pac:.4f}" if use_sb_pooled_pac else f"{med_pac:.3f}",
+        help="Unbiased Patient-Pooled Tort Delta-Beta PAC MI",
+    )
+    if (
+        len(patient_data) > 0
+        and "Aperiodic_1f_Exponent" in patient_data.columns
+        and float(pd.to_numeric(patient_data["Aperiodic_1f_Exponent"], errors="coerce").abs().max()) > 1e-9
+    ):
+        med_1f = float(patient_data["Aperiodic_1f_Exponent"].median())
+        col_sb6.metric("1/f Exponent (χ)", f"{med_1f:.2f}", help="FOOOF Aperiodic Spectral Slope (Flattens in Severe SSPE)")
+    else:
+        col_sb6.metric("Sample Entropy", f"{med_se:.2f}", help="Nonlinear Complexity")
 
     paz_count = int(patient_data["PAZ_Warning"].sum()) if len(patient_data) > 0 else 0
     if paz_count > 0:
@@ -3214,12 +3445,12 @@ def main() -> None:
         )
 
     # Lazy top-K ERP extraction (no np.roll, polarity-aligned)
-    top_bursts = patient_data.nlargest(burst_count, "AI_Confidence")
-    top_ids = tuple(top_bursts["Burst_ID"].astype(str).tolist())
+    top_bursts = patient_data.nlargest(burst_count, "AI_Confidence") if len(patient_data) > 0 else patient_data
+    top_ids = tuple(top_bursts["Burst_ID"].astype(str).tolist()) if len(top_bursts) > 0 else ()
     erp_window, aligned_waves, _ = load_patient_erp_and_waves(
         store, store_id, target_patient, top_ids
     )
-    if store is None:
+    if has_cohort and store is None:
         st.warning("⚠️ Neither `waveforms/` shards nor `burst_waveforms.npz` was found.")
 
     # --------------------------------------------------------------------------
@@ -3373,24 +3604,37 @@ def main() -> None:
                 chosen_fig = fig_map[export_choice]
                 exp_c1, exp_c2 = st.columns(2)
                 with exp_c1:
-                    fig_html = chosen_fig.to_html(full_html=True, include_plotlyjs="cdn")
-                    st.download_button(
-                        "Download Interactive HTML",
-                        data=fig_html.encode("utf-8"),
-                        file_name=f"{export_choice.lower().replace(' ', '_')}.html",
-                        mime="text/html",
-                    )
+                    if st.button("Prepare Interactive HTML", key="btn_prep_tab1_html"):
+                        st.session_state["tab1_export_html"] = (
+                            export_choice,
+                            chosen_fig.to_html(full_html=True, include_plotlyjs="cdn").encode("utf-8"),
+                        )
+                    cached_html = st.session_state.get("tab1_export_html")
+                    if cached_html and cached_html[0] == export_choice:
+                        st.download_button(
+                            "Download Interactive HTML",
+                            data=cached_html[1],
+                            file_name=f"{export_choice.lower().replace(' ', '_')}.html",
+                            mime="text/html",
+                        )
                 with exp_c2:
-                    try:
-                        svg_bytes = chosen_fig.to_image(format="svg")
+                    if st.button("Prepare Vector SVG (Kaleido)", key="btn_prep_tab1_svg"):
+                        try:
+                            st.session_state["tab1_export_svg"] = (
+                                export_choice,
+                                chosen_fig.to_image(format="svg"),
+                            )
+                        except Exception:
+                            st.session_state["tab1_export_svg"] = None
+                            st.caption("Vector SVG export requires `kaleido` (use HTML export or Plotly camera icon).")
+                    cached_svg = st.session_state.get("tab1_export_svg")
+                    if cached_svg and cached_svg[0] == export_choice:
                         st.download_button(
                             "Download Vector SVG",
-                            data=svg_bytes,
+                            data=cached_svg[1],
                             file_name=f"{export_choice.lower().replace(' ', '_')}.svg",
                             mime="image/svg+xml",
                         )
-                    except Exception:
-                        st.caption("Vector SVG export requires `kaleido` (use HTML export or Plotly camera icon).")
 
     # ==========================================================================
     # TAB 2: BURST DYNAMICS, ERSP, FHN & XAI EXPLAINABILITY
@@ -3556,8 +3800,8 @@ def main() -> None:
         )
         st.dataframe(stage_df, hide_index=True, width="stretch")
 
-        staging_res = compute_patient_staging_summary(patient_data)
-        diff_res = compute_patient_differential_summary(patient_data, store, target_patient)
+        diff_res = _cached_patient_differential_summary(patient_data, store, store_id, target_patient)
+        staging_res = compute_patient_staging_summary(patient_data, verdict=str(diff_res.get("verdict")))
         st.markdown("---")
         st.markdown(f"#### CURRENT PATIENT: {target_patient} — 4-CLASS DIFFERENTIAL & STAGE ASSESSMENT")
         render_differential_verdict_panel(diff_res)
@@ -3565,14 +3809,21 @@ def main() -> None:
 
         colA, colB = st.columns([1.0, 1.35])
         with colA:
-            st.info(
-                f"**ASSIGNED JABBOUR STAGE**\n\n"
-                f"# Stage {staging_res['stage_code']}\n"
-                f"**{staging_res['stage']}**\n\n"
-                f"PI={staging_res['pi']:.1f} · IBI={staging_res['med_ibi']:.1f}s · "
-                f"CV={staging_res['med_cv']:.3f} · SR={staging_res['med_sr']:.1f}%\n\n"
-                f"**HMM Viterbi Dominant State:** {staging_res['hmm_stage']}"
-            )
+            if staging_res.get("applicable", True):
+                st.info(
+                    f"**ASSIGNED JABBOUR STAGE**\n\n"
+                    f"# Stage {staging_res['stage_code']}\n"
+                    f"**{staging_res['stage']}**\n\n"
+                    f"PI={staging_res['pi']:.1f} · IBI={staging_res['med_ibi']:.1f}s · "
+                    f"CV={staging_res['med_cv']:.3f} · SR={staging_res['med_sr']:.1f}%\n\n"
+                    f"**HMM Viterbi Dominant State:** {staging_res['hmm_stage']}"
+                )
+            else:
+                st.warning(
+                    f"**JABBOUR STAGE: NOT APPLICABLE**\n\n"
+                    f"{staging_res['stage']}\n\n"
+                    "Jabbour SSPE clinical staging applies only to confirmed or possible SSPE recordings."
+                )
             if staging_res["hmm_posterior"]:
                 post_df = pd.DataFrame(
                     [
@@ -3588,48 +3839,62 @@ def main() -> None:
 
         st.plotly_chart(build_hmm_timeline_figure(patient_data), width="stretch")
 
-        # One-Click Clinical Summary Report Download
+        # One-Click Clinical Summary Report Download (lazy generation avoids eager WeasyPrint/HTML work)
         st.markdown("---")
         st.subheader("One-Click Clinical Summary Report")
-        report_figs: dict[str, Any] = {}
-        if erp_window is not None:
-            report_figs["Real Event-Related Spectral Perturbation (Cz)"] = compute_ersp_figure(
-                erp_window[9], fs=256
-            )
-        report_figs["HMM Viterbi Temporal Trajectory"] = build_hmm_timeline_figure(patient_data)
-
-        report_html = generate_clinical_report_html(
-            patient_id=target_patient,
-            patient_df=patient_data,
-            cohort_df=df,
-            staging_result=staging_res,
-            figures_html=report_figs,
-            visit_meta={"n_bursts": len(patient_data), "fs": 256},
-            model_meta={"version": "sspe_core v3.0", "device": "Dashboard"},
-            differential_result=diff_res,
-        )
         dl_c1, dl_c2 = st.columns(2)
         with dl_c1:
-            st.download_button(
-                "Download Printable Clinical Report (.html)",
-                data=report_html.encode("utf-8"),
-                file_name=f"{target_patient}_clinical_report.html",
-                mime="text/html",
-                type="primary",
-            )
-        with dl_c2:
-            pdf_bytes = try_export_pdf_bytes(report_html)
-            if pdf_bytes is not None:
-                st.download_button(
-                    "Download Clinical Report (.pdf)",
-                    data=pdf_bytes,
-                    file_name=f"{target_patient}_clinical_report.pdf",
-                    mime="application/pdf",
+            if st.button("Build Printable Clinical Report (.html)", type="primary", key=f"btn_build_rep_{target_patient}"):
+                report_figs: dict[str, Any] = {}
+                if erp_window is not None:
+                    report_figs["Real Event-Related Spectral Perturbation (Cz)"] = compute_ersp_figure(
+                        erp_window[9], fs=256
+                    )
+                report_figs["HMM Viterbi Temporal Trajectory"] = build_hmm_timeline_figure(patient_data)
+                st.session_state["tab4_report_html"] = (
+                    target_patient,
+                    generate_clinical_report_html(
+                        patient_id=target_patient,
+                        patient_df=patient_data,
+                        cohort_df=df,
+                        staging_result=staging_res,
+                        figures_html=report_figs,
+                        visit_meta={"n_bursts": len(patient_data), "fs": 256},
+                        model_meta={"version": "sspe_core v3.0", "device": "Dashboard"},
+                        differential_result=diff_res,
+                    ),
                 )
+            cached_rep = st.session_state.get("tab4_report_html")
+            if cached_rep and cached_rep[0] == target_patient:
+                st.download_button(
+                    "Download Printable Clinical Report (.html)",
+                    data=cached_rep[1].encode("utf-8"),
+                    file_name=f"{target_patient}_clinical_report.html",
+                    mime="text/html",
+                    type="primary",
+                    key=f"dl_tab4_html_{target_patient}",
+                )
+        with dl_c2:
+            cached_rep = st.session_state.get("tab4_report_html")
+            if cached_rep and cached_rep[0] == target_patient:
+                if st.button("Render Server-Side PDF (WeasyPrint)", key=f"btn_pdf_{target_patient}"):
+                    pdf_bytes = try_export_pdf_bytes(cached_rep[1])
+                    if pdf_bytes is not None:
+                        st.session_state["tab4_report_pdf"] = (target_patient, pdf_bytes)
+                    else:
+                        st.info("Install `weasyprint` for direct server-side PDF, or use the HTML report's **Print / Save PDF** button.")
+                cached_pdf = st.session_state.get("tab4_report_pdf")
+                if cached_pdf and cached_pdf[0] == target_patient:
+                    st.download_button(
+                        "Download Clinical Report (.pdf)",
+                        data=cached_pdf[1],
+                        file_name=f"{target_patient}_clinical_report.pdf",
+                        mime="application/pdf",
+                        key=f"dl_tab4_pdf_{target_patient}",
+                    )
             else:
                 st.caption(
-                    "The HTML report includes a built-in **Print / Save PDF** (`@media print`) button; "
-                    "install `weasyprint` for direct server-side PDF export."
+                    "Click **Build Printable Clinical Report (.html)** to generate an `@media print` PDF-ready report."
                 )
 
         st.markdown("---")
@@ -3749,13 +4014,16 @@ def main() -> None:
                 key="longitudinal_csv_upload",
             )
             if long_upload is not None:
-                df_long = pd.read_csv(long_upload)
-                fig_u, prog_u = build_longitudinal_3d_figure(df_long, log_amp=t5_log_amp)
-                if fig_u is not None and not prog_u.empty:
-                    st.plotly_chart(fig_u, width="stretch")
-                    st.dataframe(prog_u, hide_index=True, width="stretch")
-                else:
-                    st.warning("Uploaded CSV does not contain ≥2 visits for any patient.")
+                try:
+                    df_long = pd.read_csv(long_upload)
+                    fig_u, prog_u = build_longitudinal_3d_figure(df_long, log_amp=t5_log_amp)
+                    if fig_u is not None and not prog_u.empty:
+                        st.plotly_chart(fig_u, width="stretch")
+                        st.dataframe(prog_u, hide_index=True, width="stretch")
+                    else:
+                        st.warning("Uploaded CSV does not contain ≥2 visits for any patient.")
+                except Exception as exc:
+                    st.error(f"Could not parse uploaded longitudinal CSV: {exc}")
 
         st.markdown("---")
         st.subheader("🩺 Clinical Metadata & De-Identified Demographic Correlation Engine")
@@ -3779,7 +4047,12 @@ def main() -> None:
                 type=["csv"],
                 key="clinical_metadata_csv_upload",
             )
-        ext_meta_df = pd.read_csv(meta_upload) if meta_upload is not None else None
+        ext_meta_df = None
+        if meta_upload is not None:
+            try:
+                ext_meta_df = pd.read_csv(meta_upload)
+            except Exception as exc:
+                st.error(f"Could not parse uploaded clinical metadata CSV: {exc}")
         clin_res = _cached_clinical_corr(df, ext_meta_df)
         corr_tbl = clin_res["numeric_correlations"]
         grp_tbl = clin_res["group_comparisons"]
@@ -3824,14 +4097,16 @@ def main() -> None:
             st.plotly_chart(build_canonical_template_figure(canonical_template), width="stretch")
             st.markdown("---")
 
-        wpli_meta = compute_wpli_archetypes_cached(store, store_id, df)
+        grammar_extras = load_grammar_extras()
+        saved_arch = tuple(grammar_extras.get("delta_wpli_archetypes", ()))
+        wpli_meta = compute_wpli_archetypes_cached(store, store_id, df, grammar_archetypes=saved_arch)
         arch_names = tuple(wpli_meta["archetype_names"])
 
         st.markdown("**Dynamically Named Delta wPLI NMF Archetypes**")
         arch_cols = st.columns(4)
         for idx, name in enumerate(arch_names):
             col_name = f"Delta_Connectivity_A{idx + 1}"
-            med_score = float(df[col_name].median()) if col_name in df.columns else 0.0
+            med_score = float(df[col_name].median()) if col_name in df.columns and not df.empty else 0.0
             arch_cols[idx].metric(f"Archetype A{idx + 1}", name, f"Median: {med_score:.3f}")
 
         if explained_variance is not None and len(explained_variance) > 0:
@@ -3855,7 +4130,6 @@ def main() -> None:
             st.subheader("4. Global Feature Interconnectivity")
             st.plotly_chart(build_correlation_heatmap_figure(df, arch_names), width="stretch")
 
-        grammar_extras = load_grammar_extras()
         fig_comod = build_pac_comodulogram_figure(grammar_extras)
         fig_aper = build_aperiodic_psd_figure(grammar_extras)
         if fig_comod is not None or fig_aper is not None:
@@ -3938,20 +4212,32 @@ def main() -> None:
         st.markdown("### 📤 Live Single-Patient `.edf` Upload & Inference")
         st.markdown(
             "Upload a raw `.edf` EEG recording to run 10-20 standardization, channel QC, "
-            "block-max sieve, Morlet CWT, OpenVINO/PyTorch FiLM-Conformer inference, "
-            "Jabbour staging, decay manifold projection, and Clinical Report export."
+            "block-max sieve, Morlet CWT, OpenVINO/PyTorch Multi-Scale CNN + FiLM-Gated Transformer inference, "
+            "4-class differential verification, Jabbour staging (when SSPE is confirmed), and Clinical Report export."
         )
+
+        _, ckpt_preview_meta = load_xai_model_cached()
+        default_thresh = float(
+            ((ckpt_preview_meta or {}).get("calibration") or {}).get("optimal_threshold", 0.50)
+        )
+        default_thresh = float(np.clip(round(default_thresh / 0.05) * 0.05, 0.20, 0.90))
+        montage_opts = ["average", "original", "laplacian"]
+        default_montage = str(
+            ((ckpt_preview_meta or {}).get("preprocessing_config") or {}).get("montage_mode", "average")
+        ).strip().lower()
+        default_montage_idx = montage_opts.index(default_montage) if default_montage in montage_opts else 0
 
         up_col1, up_col2, up_col3 = st.columns([2.0, 1.0, 1.0])
         with up_col1:
             uploaded_edf = st.file_uploader("Upload Patient EEG (.edf)", type=["edf"], key="live_edf_up")
         with up_col2:
-            live_thresh = st.slider("Detection Threshold", 0.20, 0.90, 0.40, 0.05, key="live_thresh")
+            live_thresh = st.slider("Detection Threshold", 0.20, 0.90, default_thresh, 0.05, key="live_thresh")
             live_interp = st.checkbox("Interpolate ≤4 Bad Channels", value=True, key="live_interp")
         with up_col3:
             live_montage = st.selectbox(
                 "Preprocessing Montage",
-                ["average", "original", "laplacian"],
+                montage_opts,
+                index=default_montage_idx,
                 key="live_montage",
             )
 
@@ -3963,31 +4249,28 @@ def main() -> None:
                     st.error(f"No model checkpoint found ({', '.join(WEIGHTS_FALLBACK_ORDER)}).")
                 else:
                     cohort_models = load_cohort_models_cached()
-                    tmp_path = None
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(uploaded_edf.name)) or "uploaded.edf"
+                    if not safe_name.lower().endswith(".edf"):
+                        safe_name = f"{safe_name}.edf"
                     try:
-                        with tempfile.NamedTemporaryFile(suffix=".edf", delete=False) as tmp:
-                            tmp.write(uploaded_edf.getbuffer())
-                            tmp_path = tmp.name
-                        with st.spinner("Preprocessing EDF & running FiLM-Conformer inference..."):
-                            live_res = run_single_edf_inference(
-                                tmp_path,
-                                threshold=live_thresh,
-                                montage=live_montage,
-                                interpolate_bads=live_interp,
-                                engine=engine,
-                                ckpt_meta=ckpt_meta,
-                                cohort_models=cohort_models,
-                            )
+                        with tempfile.TemporaryDirectory() as tmp_dir:
+                            tmp_path = os.path.join(tmp_dir, safe_name)
+                            with open(tmp_path, "wb") as f_out:
+                                f_out.write(uploaded_edf.getbuffer())
+                            with st.spinner("Preprocessing EDF & running Multi-Scale CNN + FiLM-Gated Transformer inference..."):
+                                live_res = run_single_edf_inference(
+                                    tmp_path,
+                                    threshold=live_thresh,
+                                    montage=live_montage,
+                                    interpolate_bads=live_interp,
+                                    engine=engine,
+                                    ckpt_meta=ckpt_meta,
+                                    cohort_models=cohort_models,
+                                )
                         live_res["uploaded_filename"] = uploaded_edf.name
                         st.session_state["live_edf_result"] = live_res
                     except Exception as exc:
                         st.error(f"Failed to process EDF `{uploaded_edf.name}`: {exc}")
-                    finally:
-                        if tmp_path and os.path.isfile(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
 
         live_res = st.session_state.get("live_edf_result")
         if live_res is not None:
@@ -4015,23 +4298,34 @@ def main() -> None:
                 st.dataframe(pd.DataFrame(qc_rows), hide_index=True, width="stretch")
 
             live_diff = live_res.get("differential") or verify_recording_sspe_differential([])
+            live_verdict = str(live_diff.get("verdict", "NORMAL_OR_NONSPECIFIC"))
             st.markdown("#### Recording-Level 4-Class Differential Diagnosis")
             render_differential_verdict_panel(live_diff)
 
+            is_sspe_live = (not live_df.empty) and (live_verdict in ("CONFIRMED_SSPE", "POSSIBLE_ATYPICAL_SSPE"))
+            live_stage = compute_patient_staging_summary(live_df, verdict=live_verdict)
+
             if live_df.empty:
-                st.warning("No SSPE bursts detected above threshold in this recording.")
-                live_stage = compute_patient_staging_summary(live_df)
+                st.info(
+                    f"No Radermecker complexes detected above threshold (`{live_verdict}`). "
+                    "**Jabbour SSPE Staging: Not Applicable.**"
+                )
+            elif not is_sspe_live:
+                st.warning(
+                    f"Recording classified as **`{live_verdict}`** ({len(live_df)} candidate window(s) inspected). "
+                    "**Jabbour SSPE Clinical Staging and SSPE Decay Manifold Projection are suppressed** "
+                    "because SSPE was not confirmed."
+                )
             else:
-                live_stage = compute_patient_staging_summary(live_df)
                 lm1, lm2, lm3, lm4 = st.columns(4)
                 lm1.metric("Detected Bursts", len(live_df))
                 lm2.metric("Assigned Jabbour Stage", f"Stage {live_stage['stage_code']}")
                 lm3.metric("Periodicity Index (PI)", f"{live_stage['pi']:.1f}")
                 lm4.metric("PAZ Warnings", int(live_df["PAZ_Warning"].sum()))
 
-                # Project onto Reference 3D Decay Manifold
+                # Project onto Reference 3D Decay Manifold (confirmed/possible SSPE only)
                 live_plot = live_df[live_df["Rolling_Median_IBI_s"].notna()].copy()
-                if not live_plot.empty:
+                if not live_plot.empty and not df_ibi.empty:
                     fig_proj = build_decay_manifold_figure(df_ibi)
                     fig_proj.add_trace(
                         go.Scatter3d(
@@ -4075,11 +4369,15 @@ def main() -> None:
                     width="stretch",
                 )
 
-            live_figs = {"HMM Viterbi Trajectory": build_hmm_timeline_figure(live_df)} if not live_df.empty else {}
+            live_figs = (
+                {"HMM Viterbi Trajectory": build_hmm_timeline_figure(live_df)}
+                if is_sspe_live
+                else {}
+            )
             live_html = generate_clinical_report_html(
                 patient_id=str(meta.get("patient_id") or "UPLOADED"),
                 patient_df=live_df,
-                cohort_df=df,
+                cohort_df=df if has_cohort else None,
                 staging_result=live_stage,
                 figures_html=live_figs,
                 visit_meta={

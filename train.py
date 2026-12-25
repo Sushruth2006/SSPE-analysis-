@@ -28,7 +28,7 @@ from sspe_core.biophysics import (
     precompute_recording_context_features,
     precompute_recording_cwt_summaries,
 )
-from sspe_core.checkpoint import load_checkpoint, save_checkpoint
+from sspe_core.checkpoint import build_signal_config_from_meta, load_checkpoint, save_checkpoint
 from sspe_core.config import CLASS_MAP, CLASS_NAMES_4, ModelConfig, SignalConfig
 from sspe_core.mimic_benchmarks import build_mimic_suite, generate_artifact_battery_eeg
 from sspe_core.model import FocalLoss, RadermeckerTransformer
@@ -37,6 +37,7 @@ from sspe_core.preprocessing import (
     fast_block_max_sieve,
     load_and_preprocess_edf,
     parse_bids_events,
+    preprocess_mimic_array,
 )
 from sspe_core.utils import (
     configure_logging,
@@ -118,41 +119,6 @@ class StratifiedSSPEEpochSampler(Sampler[int]):
         return iter(combined.tolist())
 
 
-def preprocess_mimic_array(
-    data_uv: np.ndarray,
-    cfg: SignalConfig,
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """
-    Match `load_and_preprocess_edf` signal conditioning on 19-ch 256 Hz mimic arrays:
-    1) Pre-LPF 30-70 Hz RMS muscle envelope -> `emg_hf_rms_uv`
-    2) 0.5-30 Hz zero-phase bandpass filtering.
-    """
-    fs = float(cfg.fs)
-    nyquist = fs / 2.0
-    clean = np.nan_to_num(data_uv.astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
-
-    emg_hf_rms_uv: np.ndarray | None = None
-    hf_hi = min(70.0, nyquist - 2.0)
-    if fs >= 130.0 and hf_hi > 32.0 and clean.shape[1] > 32:
-        sos_hf = butter(4, [30.0 / nyquist, hf_hi / nyquist], btype="band", output="sos")
-        hf_sq = np.square(sosfiltfilt(sos_hf, clean, axis=1))
-        med_sq = np.median(hf_sq, axis=0)
-        win_rms = max(1, int(round(0.25 * fs)))
-        smooth_sq = uniform_filter1d(med_sq, size=win_rms, mode="nearest")
-        emg_hf_rms_uv = np.sqrt(np.maximum(smooth_sq, 0.0)).astype(np.float32)
-
-    h_freq = min(cfg.h_freq_hz, nyquist - 0.5) if nyquist > cfg.l_freq_hz + 1.0 else None
-    filtered = mne.filter.filter_data(
-        clean,
-        sfreq=fs,
-        l_freq=cfg.l_freq_hz,
-        h_freq=h_freq,
-        n_jobs=1,
-        verbose="ERROR",
-    )
-    return filtered, emg_hf_rms_uv
-
-
 def augment_batch(
     x_batch: torch.Tensor,
     phys_batch: torch.Tensor,
@@ -171,12 +137,12 @@ def augment_batch(
        `f0` (`scaled_absolute_v`) and `f1` (`relative_amplitude`) identically before
        FiLM log1p + z-score standardization.
     3. Safe channel dropout (`p_drop`, 1-3 channels):
-       - Never drops the single peak channel on high-pop samples (`f9 > log1p(3.0)`) so
-         `ELECT_POP` artifacts retain their spatial signature.
+       - Skips channel dropout on focal electrode-pop samples (`f9 > log1p(3.0)`) so
+         `ELECT_POP` artifacts retain their exact focal peak/ratio signature.
        - Zeros dropped channels and resets Cz-dependent (`f2, f3, f7`), C3/C4-dependent
-         (`f6`), and Fp1/Fp2-or-posterior-dependent (`f10`) physics to `phys_mean`
-         (outside `_LOG1P_INDICES=(0, 1, 5)`, raw `phys_mean` maps to standardized 0.0),
-         while scaling `f8` (`spatial_generality`) proportionally to remaining channel count.
+         (`f6`), and EOG-dependent (`f10`, when BOTH Fp1 & Fp2 or all posterior channels
+         are dropped) physics to `phys_mean` (outside `_LOG1P_INDICES=(0, 1, 5)`, raw
+         `phys_mean` maps directly to standardized 0.0).
     4. Band-limited additive noise (`p_noise`, 0.5-30 Hz FFT bandpass, sigma=0.03),
        keeping dropped channels at 0.0.
     """
@@ -204,20 +170,16 @@ def augment_batch(
     drop_mask: torch.Tensor | None = None
     if p_drop > 0.0 and n_ch >= 6:
         drop_sample = torch.rand(bsz, device=dev) < p_drop
+        if phys.shape[1] > 9:
+            # Skip channel dropout on focal electrode-pop samples so f9 remains truthful
+            is_pop = phys[:, 9] > math.log1p(3.0)
+            drop_sample = drop_sample & (~is_pop)
         n_drop = torch.where(
             drop_sample,
             torch.randint(1, min(4, n_ch), (bsz,), device=dev),
             torch.zeros(bsz, dtype=torch.long, device=dev),
         )
         scores = torch.rand(bsz, n_ch, device=dev)
-        if phys.shape[1] > 9:
-            # Protect the peak channel on focal electrode-pop artifacts so f9 remains truthful
-            ch_peak = x.abs().amax(dim=2).argmax(dim=1)
-            is_pop = phys[:, 9] > math.log1p(3.0)
-            pop_protect = torch.zeros(bsz, n_ch, device=dev, dtype=torch.bool)
-            pop_protect.scatter_(1, ch_peak.unsqueeze(1), is_pop.unsqueeze(1))
-            scores = scores.masked_fill(pop_protect, 2.0)
-
         perm = scores.argsort(dim=1)
         drop_mask = perm < n_drop.unsqueeze(1)
         x = x.masked_fill(drop_mask.unsqueeze(-1), 0.0)
@@ -233,13 +195,11 @@ def augment_batch(
             phys[:, 6] = torch.where(c3_c4_dropped, phys_mean[6], phys[:, 6])
 
             if phys.shape[1] >= 14:
-                fp_dropped = drop_mask[:, 0] | drop_mask[:, 1]
+                # Frontal EOG ratio uses max(|Fp1|, |Fp2|), so it is only invalidated when both are dropped
+                fp_dropped = drop_mask[:, 0] & drop_mask[:, 1]
                 post_all_dropped = drop_mask[:, [13, 14, 15, 17, 18]].all(dim=1)
                 eog_invalid = fp_dropped | post_all_dropped
                 phys[:, 10] = torch.where(eog_invalid, phys_mean[10], phys[:, 10])
-                # Adjust spatial_generality mildly when channels are dropped
-                kept_frac = (n_ch - drop_mask.sum(dim=1).to(dtype=dtype)) / float(n_ch)
-                phys[:, 8] = torch.clamp(phys[:, 8] * kept_frac, 0.0, 1.0)
 
     # 4. Band-limited additive noise (0.5 - 30 Hz via on-device FFT mask, sigma=0.03)
     if p_noise > 0.0:
@@ -1545,12 +1505,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Train 4-Class 14D FiLM-Gated RadermeckerTransformer with zero-leakage splits & hard-negative mining."
     )
     parser.add_argument("--data-dir", type=str, default=os.path.join("data", "train"))
-    parser.add_argument("--labels-dir", type=str, default="auto_labels")
+    parser.add_argument("--labels-dir", type=str, default="auto_labels_v4")
     parser.add_argument(
         "--manifest",
         type=str,
-        default=os.path.join("splits", "autolabel_manifest.json"),
-        help="Path to autolabel_manifest.json (or fallback patient_split_manifest.json).",
+        default=os.path.join("splits", "autolabel_manifest_v4.json"),
+        help="Path to autolabel_manifest_v4.json (or fallback patient_split_manifest_v4.json).",
     )
     parser.add_argument(
         "--benchmark-manifest",
@@ -1560,10 +1520,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cache-dataset",
         type=str,
-        default=os.path.join("splits", "compiled_train_v3.npz"),
+        default=os.path.join("splits", "compiled_train_v4_avg.npz"),
         help="Path to cached compiled 14D dataset (.npz).",
     )
-    parser.add_argument("--rebuild-cache", action="store_true", help="Force recomputing compiled_train_v3.npz.")
+    parser.add_argument("--rebuild-cache", action="store_true", help="Force recomputing compiled dataset cache.")
     parser.add_argument(
         "--out-weights",
         type=str,
@@ -1619,8 +1579,24 @@ def main(argv: list[str] | None = None) -> None:
     if out_base in ("sspe_transformer_weights.pth", "sspe_transformer_v2.pth"):
         raise ValueError(f"Refusing to overwrite protected checkpoint '{out_base}'! Use sspe_transformer_v3.pth.")
 
-    signal_cfg = SignalConfig(montage_mode=args.montage)
-    logger.info("SignalConfig montage_mode=%s", signal_cfg.montage_mode)
+    cal_pre_model: RadermeckerTransformer | None = None
+    cal_pre_meta: dict[str, Any] | None = None
+    if args.calibrate_only:
+        cal_pre_model, cal_pre_meta = load_checkpoint(
+            args.calibrate_only, device=device, for_inference=False
+        )
+        signal_cfg = build_signal_config_from_meta(cal_pre_meta)
+        logger.info(
+            "Calibrate-Only mode: inherited SignalConfig from %s (montage_mode=%s, fs=%d, band=%.1f-%.1f Hz)",
+            args.calibrate_only,
+            signal_cfg.montage_mode,
+            signal_cfg.fs,
+            signal_cfg.l_freq_hz,
+            signal_cfg.h_freq_hz,
+        )
+    else:
+        signal_cfg = SignalConfig(montage_mode=args.montage)
+        logger.info("SignalConfig montage_mode=%s", signal_cfg.montage_mode)
     train_patients, val_patients, test_patients_all = _resolve_splits_from_manifests(
         manifest_path=args.manifest,
         fold=args.fold,
@@ -1641,12 +1617,29 @@ def main(argv: list[str] | None = None) -> None:
     use_cache = bool(cache_path) and os.path.exists(cache_path) and not args.rebuild_cache
     if use_cache:
         train_data, val_data, patient_map, cache_meta = load_compiled_cache(cache_path)
+        manifest_mismatch = (
+            "manifest" in cache_meta
+            and os.path.normcase(os.path.abspath(str(cache_meta["manifest"])))
+            != os.path.normcase(os.path.abspath(args.manifest))
+        )
+        labels_mismatch = (
+            "labels_dir" in cache_meta
+            and os.path.normcase(os.path.abspath(str(cache_meta["labels_dir"])))
+            != os.path.normcase(os.path.abspath(args.labels_dir))
+        )
+        seed_mismatch = "seed" in cache_meta and int(cache_meta["seed"]) != int(args.seed)
         if (
             int(cache_meta.get("fold", -1)) != int(args.fold)
             or int(cache_meta.get("cond_dim", 0)) != 14
             or str(cache_meta.get("montage_mode", "original")) != str(signal_cfg.montage_mode)
+            or manifest_mismatch
+            or labels_mismatch
+            or seed_mismatch
         ):
-            logger.info("Cache metadata mismatch (fold/cond_dim/montage_mode); rebuilding %s ...", cache_path)
+            logger.info(
+                "Cache metadata mismatch (fold/cond_dim/montage_mode/manifest/labels_dir/seed); rebuilding %s ...",
+                cache_path,
+            )
             use_cache = False
         else:
             logger.info("Loaded precompiled 14D cache from %s", cache_path)
@@ -1677,6 +1670,8 @@ def main(argv: list[str] | None = None) -> None:
                     "num_clinical_classes": 4,
                     "montage_mode": str(signal_cfg.montage_mode),
                     "manifest": os.path.abspath(args.manifest),
+                    "labels_dir": os.path.abspath(args.labels_dir),
+                    "seed": int(args.seed),
                 },
             )
             logger.info("Saved precompiled 14D cache to %s", cache_path)
@@ -1745,7 +1740,8 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     if args.calibrate_only:
-        cal_model, cal_meta = load_checkpoint(args.calibrate_only, device=device, for_inference=False)
+        assert cal_pre_model is not None and cal_pre_meta is not None
+        cal_model, cal_meta = cal_pre_model, cal_pre_meta
         cal_res = calibrate_and_select_threshold(
             model=cal_model,
             val_loader=val_loader,
@@ -1822,13 +1818,15 @@ def main(argv: list[str] | None = None) -> None:
         ws_model, _ = load_checkpoint(args.warm_start, device=device, for_inference=False, strict=False)
         ws_sd = ws_model.state_dict()
         tgt_sd = model.state_dict()
+        # Preserve current training fold's freshly fitted FiLM standardization buffers
+        skip_film_stats = {"film_gating.phys_mean", "film_gating.phys_std"}
         compat = {
             k: v
             for k, v in ws_sd.items()
-            if k in tgt_sd and tgt_sd[k].shape == v.shape
+            if k in tgt_sd and k not in skip_film_stats and tgt_sd[k].shape == v.shape
         }
         model.load_state_dict(compat, strict=False)
-        logger.info("Warm-started %d/%d parameter tensors from %s", len(compat), len(tgt_sd), args.warm_start)
+        logger.info("Warm-started %d/%d parameter tensors from %s (kept current fold FiLM stats)", len(compat), len(tgt_sd), args.warm_start)
 
     # 3. Capped balanced class weights based on effective per-epoch sampler counts + CrossEntropyLoss
     train_counts = np.bincount(train_data["labels"], minlength=4).astype(np.float64)
@@ -1908,13 +1906,18 @@ def main(argv: list[str] | None = None) -> None:
 
         sample_weights = np.ones(n_train, dtype=np.float64)
         sample_weights[hard_mask] = float(args.hard_neg_weight)
-        # Keep positive SSPE balanced if hard negatives are numerous
+        # Keep positive SSPE balanced cleanly (downsampling positives when n_pos > sspe_per_epoch
+        # rather than inflating positive mass with an unbounded floor)
         pos_mask = train_data["labels"] == 0
-        if np.any(pos_mask):
+        n_pos = int(np.sum(pos_mask))
+        if n_pos > 0:
+            if args.sspe_per_epoch > 0 and n_pos > int(args.sspe_per_epoch):
+                sample_weights[pos_mask] = float(args.sspe_per_epoch) / float(n_pos)
             neg_mass = float(np.sum(sample_weights[~pos_mask]))
             pos_mass = float(np.sum(sample_weights[pos_mask]))
-            if pos_mass > 0:
-                sample_weights[pos_mask] *= max(1.0, (0.55 * neg_mass) / pos_mass)
+            if pos_mass > 0.0 and neg_mass > 0.0:
+                target_pos_mass = 0.55 * neg_mass
+                sample_weights[pos_mask] *= float(np.clip(target_pos_mass / pos_mass, 0.25, 4.0))
 
         hn_samples = min(n_train, max(eff_train_len, 2400))
         if args.max_samples_per_epoch > 0:
@@ -1954,9 +1957,9 @@ def main(argv: list[str] | None = None) -> None:
             logger=logger,
             stage_label=f"HardNeg{hn_round + 1}",
             grl_start_epoch=0,
-            init_best_val_loss=float("inf"),
+            init_best_val_loss=float(best_val_loss),
         )
-        if hn_state is not None:
+        if hn_state is not None and hn_val_loss < best_val_loss:
             best_state_dict = hn_state
             best_val_loss = hn_val_loss
             best_epoch = args.epochs + hn_ep

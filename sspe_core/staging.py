@@ -6,9 +6,7 @@ import logging
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-import pacmap
 import pandas as pd
-from hmmlearn.hmm import GaussianHMM
 from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score
 from sklearn.mixture import GaussianMixture
@@ -40,8 +38,20 @@ def deduplicate_and_compute_ibi(
     if not candidates:
         return []
 
-    # Copy dicts so caller containers aren't mutated unexpectedly
-    pool = [dict(c) for c in candidates]
+    # Copy dicts and discard candidates with non-finite timestamps so NaN cannot wipe out NMS
+    pool: list[dict[str, Any]] = []
+    for c in candidates:
+        t_val = c.get("true_burst_time")
+        try:
+            tf = float(t_val)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(tf):
+            item = dict(c)
+            item["true_burst_time"] = tf
+            pool.append(item)
+    if not pool:
+        return []
     pool.sort(key=lambda c: float(c.get("conf", 0.0)), reverse=True)
 
     nms_kept: list[dict[str, Any]] = []
@@ -167,13 +177,18 @@ def add_temporal_staging_metrics(
     df: pd.DataFrame,
     cfg: StagingConfig | None = None,
 ) -> pd.DataFrame:
-    """Compute per-patient Rolling_Median_IBI_s, IBI_Periodicity_CoV, Bursts_Per_Minute, and Periodicity_Index_PI."""
+    """Compute per-recording Rolling_Median_IBI_s, IBI_Periodicity_CoV, Bursts_Per_Minute, and Periodicity_Index_PI."""
     cfg = cfg or StagingConfig()
-    out = df.sort_values(by=["Patient_ID", "Timestamp_s"]).reset_index(drop=True)
-    out["Rolling_Median_IBI_s"] = out.groupby("Patient_ID")["Inter_Burst_Interval_s"].transform(
+    grp_col = (
+        "Recording_ID"
+        if ("Recording_ID" in df.columns and df["Recording_ID"].notna().all())
+        else "Patient_ID"
+    )
+    out = df.sort_values(by=[grp_col, "Timestamp_s"]).reset_index(drop=True)
+    out["Rolling_Median_IBI_s"] = out.groupby(grp_col)["Inter_Burst_Interval_s"].transform(
         lambda x: x.rolling(window=5, min_periods=1, center=True).median()
     )
-    out["IBI_Periodicity_CoV"] = out.groupby("Patient_ID")["Inter_Burst_Interval_s"].transform(
+    out["IBI_Periodicity_CoV"] = out.groupby(grp_col)["Inter_Burst_Interval_s"].transform(
         compute_ibi_cov
     )
     out["Bursts_Per_Minute"] = 60.0 / (out["Rolling_Median_IBI_s"] + 1e-6)
@@ -369,7 +384,12 @@ def fit_cohort_clustering_and_hmm(
         raise ValueError(f"Need at least 3 bursts for cohort clustering; got {n_samples}.")
 
     phys_cols = [c for c in (*_BASE_PHYS_COLS, *_CROSS_PHYS_COLS) if c in out.columns]
-    raw_phys = out[phys_cols].to_numpy(dtype=np.float32, copy=True)
+    raw_phys = out[phys_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float32, copy=True)
+    if not np.all(np.isfinite(raw_phys)):
+        col_meds = np.nanmedian(np.where(np.isfinite(raw_phys), raw_phys, np.nan), axis=0)
+        col_meds = np.where(np.isfinite(col_meds), col_meds, 0.0)
+        bad_r, bad_c = np.where(~np.isfinite(raw_phys))
+        raw_phys[bad_r, bad_c] = col_meds[bad_c].astype(np.float32)
 
     for col_idx, col in enumerate(phys_cols):
         if col in _LOG10_COLS:
@@ -384,7 +404,7 @@ def fit_cohort_clustering_and_hmm(
 
     staging_weights = np.array([_WEIGHT_MAP.get(c, 1.5) for c in phys_cols], dtype=np.float32)
 
-    lat_arr = np.asarray(latent_matrix, dtype=np.float32)
+    lat_arr = np.nan_to_num(np.asarray(latent_matrix, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     n_latent_comps = min(6, n_samples - 1, lat_arr.shape[1])
     pca_latent = PCA(n_components=n_latent_comps, random_state=seed)
     latent_compressed = pca_latent.fit_transform(lat_arr)
@@ -395,13 +415,24 @@ def fit_cohort_clustering_and_hmm(
     bic_scores: dict[int, float] = {}
     silhouette_scores: dict[int, float] = {}
     max_k = min(4, n_samples)
+    k_target = min(3, n_samples)
+    cov_type = "full" if n_samples >= fused.shape[1] + 2 else "diag"
+    reused_gmm: GaussianMixture | None = None
+    reused_labels: np.ndarray | None = None
     for k in range(1, max_k + 1):
         try:
             gm_k = GaussianMixture(
-                n_components=k, covariance_type="full", reg_covar=1e-5, random_state=seed, n_init=5
+                n_components=k,
+                covariance_type=cov_type if k == k_target else "full",
+                reg_covar=1e-4 if k == k_target else 1e-5,
+                random_state=seed,
+                n_init=10 if k == k_target else 5,
             )
             lbl_k = gm_k.fit_predict(fused)
             bic_scores[k] = float(gm_k.bic(fused))
+            if k == k_target:
+                reused_gmm = gm_k
+                reused_labels = lbl_k
             if k >= 2 and len(np.unique(lbl_k)) >= 2 and n_samples > k:
                 sil_n = min(n_samples, 5000) if n_samples > 5000 else None
                 silhouette_scores[k] = float(
@@ -410,16 +441,18 @@ def fit_cohort_clustering_and_hmm(
         except Exception:
             pass
 
-    k_target = min(3, n_samples)
-    cov_type = "full" if n_samples >= fused.shape[1] + 2 else "diag"
-    gmm = GaussianMixture(
-        n_components=k_target,
-        covariance_type=cov_type,
-        reg_covar=1e-4,
-        random_state=seed,
-        n_init=10,
-    )
-    raw_labels = gmm.fit_predict(fused)
+    if reused_gmm is not None and reused_labels is not None:
+        gmm = reused_gmm
+        raw_labels = reused_labels
+    else:
+        gmm = GaussianMixture(
+            n_components=k_target,
+            covariance_type=cov_type,
+            reg_covar=1e-4,
+            random_state=seed,
+            n_init=10,
+        )
+        raw_labels = gmm.fit_predict(fused)
     out["Raw_Cluster"] = raw_labels
 
     # Clinical severity ordering (higher score = Stage 1 Classic; lower = Stage 3 Burnout)
@@ -454,11 +487,13 @@ def fit_cohort_clustering_and_hmm(
         out["Ordinal_Rank"].map(cluster_name_map).fillna(cfg.CLUSTER_ORDER[1])
     )
 
-    # Sticky GaussianHMM Viterbi temporal smoothing per patient
+    # Sticky GaussianHMM Viterbi temporal smoothing per recording (avoids multi-visit interleaving)
     n_states = len(rank_map)
-    hmm_model: GaussianHMM | None = None
+    hmm_model: Any = None
     if n_states >= 2 and n_samples >= n_states * 2:
         try:
+            from hmmlearn.hmm import GaussianHMM
+
             hmm_model = GaussianHMM(
                 n_components=n_states,
                 covariance_type="diag",
@@ -485,18 +520,25 @@ def fit_cohort_clustering_and_hmm(
             hmm_model.means_ = means_init
             hmm_model.covars_ = vars_init
 
-            # Decode per patient chronologically
+            # Decode per recording chronologically
+            grp_col = (
+                "Recording_ID"
+                if ("Recording_ID" in out.columns and out["Recording_ID"].notna().all())
+                else "Patient_ID"
+            )
             out["_orig_pos"] = np.arange(n_samples)
-            out_sorted = out.sort_values(by=["Patient_ID", "Timestamp_s"])
-            hmm_ranks = np.empty(n_samples, dtype=int)
+            try:
+                out_sorted = out.sort_values(by=[grp_col, "Timestamp_s"])
+                hmm_ranks = np.empty(n_samples, dtype=int)
 
-            for _, grp in out_sorted.groupby("Patient_ID", sort=False):
-                pos = grp["_orig_pos"].to_numpy()
-                seq = fused[pos]
-                _, state_seq = hmm_model.decode(seq, algorithm="viterbi")
-                hmm_ranks[pos] = state_seq
+                for _, grp in out_sorted.groupby(grp_col, sort=False):
+                    pos = grp["_orig_pos"].to_numpy()
+                    seq = fused[pos]
+                    _, state_seq = hmm_model.decode(seq, algorithm="viterbi")
+                    hmm_ranks[pos] = state_seq
+            finally:
+                out.drop(columns=["_orig_pos"], inplace=True, errors="ignore")
 
-            out.drop(columns=["_orig_pos"], inplace=True)
             out["HMM_Ordinal_Rank"] = hmm_ranks
             out["HMM_Morphology_Cluster"] = (
                 out["HMM_Ordinal_Rank"].map(cluster_name_map).fillna(cfg.CLUSTER_ORDER[1])
@@ -512,18 +554,25 @@ def fit_cohort_clustering_and_hmm(
     # Clinical Jabbour staging
     out["Clinical_Jabbour_Stage"] = classify_jabbour_dataframe(out)
 
-    # PaCMAP projection with small-N guard
-    pacmap_model: pacmap.PaCMAP | None = None
+    # PaCMAP projection with small-N & optional-import guard
+    pacmap_model: Any = None
     if n_samples >= 15:
-        n_neighbors = None if n_samples >= 30 else max(2, min(10, n_samples // 3))
-        pacmap_model = pacmap.PaCMAP(
-            n_components=2,
-            n_neighbors=n_neighbors,
-            MN_ratio=0.5,
-            FP_ratio=2.0,
-            random_state=seed,
-        )
-        latent_2d = pacmap_model.fit_transform(fused, init="pca")
+        try:
+            import pacmap
+
+            n_neighbors = None if n_samples >= 30 else max(2, min(10, n_samples // 3))
+            pacmap_model = pacmap.PaCMAP(
+                n_components=2,
+                n_neighbors=n_neighbors,
+                MN_ratio=0.5,
+                FP_ratio=2.0,
+                random_state=seed,
+            )
+            latent_2d = pacmap_model.fit_transform(fused, init="pca")
+        except Exception as exc:
+            logger.warning("PaCMAP projection failed/unavailable (%s); falling back to PCA.", exc)
+            pacmap_model = None
+            latent_2d = PCA(n_components=2, random_state=seed).fit_transform(fused)
     else:
         latent_2d = PCA(n_components=2, random_state=seed).fit_transform(fused)
 
@@ -600,7 +649,7 @@ def verify_recording_sspe_differential(
     bid_with_score: list[tuple[str, float]] = []
 
     for r in rows:
-        p_s = _row_float(r, ("Confidence", "conf", "P_SSPE", "sspe_prob"), default=0.5)
+        p_s = _row_float(r, ("Confidence", "AI_Confidence", "conf", "P_SSPE", "sspe_prob"), default=0.5)
         p_a = _row_float(r, ("P_Artifact", "p_artifact", "artifact_prob"), default=0.0)
         p_n = _row_float(
             r,
@@ -617,7 +666,11 @@ def verify_recording_sspe_differential(
             ts_list.append(ts)
 
         mac = _row_float(r, ("Macro_Periodicity_4_16s", "macro_periodicity_4_16s"), default=None)
-        fst = _row_float(r, ("Fast_Rhythmicity_05_35Hz", "fast_rhythmicity_05_35hz"), default=None)
+        fst = _row_float(
+            r,
+            ("Fast_Rhythmicity_05_35Hz", "Fast_Rhythmicity_05_35hz", "fast_rhythmicity_05_35hz"),
+            default=None,
+        )
         phys = r.get("physics")
         if phys is not None and hasattr(phys, "__len__") and len(phys) >= 14:
             if mac is None:
@@ -654,13 +707,14 @@ def verify_recording_sspe_differential(
             m_waves = core.shape[0]
             tri_r, tri_c = np.triu_indices(m_waves, k=1)
 
-            # Cz pairwise Pearson correlation
+            # Cz pairwise Pearson correlation (sanitize NaN/Inf first)
+            core = np.nan_to_num(core, nan=0.0, posinf=0.0, neginf=0.0)
             cz_seg = core[:, cz_idx, :]
             cz_seg = cz_seg - np.mean(cz_seg, axis=1, keepdims=True)
             cz_norms = np.linalg.norm(cz_seg, axis=1, keepdims=True)
             cz_unit = cz_seg / np.maximum(cz_norms, 1e-8)
             cz_corr_mat = cz_unit @ cz_unit.T
-            cz_med_r = float(np.median(cz_corr_mat[tri_r, tri_c]))
+            cz_med_r = float(np.nanmedian(cz_corr_mat[tri_r, tri_c]))
 
             # Multi-channel pairwise Pearson correlation
             mc_seg = core - np.mean(core, axis=2, keepdims=True)
@@ -668,9 +722,10 @@ def verify_recording_sspe_differential(
             mc_norms = np.linalg.norm(mc_flat, axis=1, keepdims=True)
             mc_unit = mc_flat / np.maximum(mc_norms, 1e-8)
             mc_corr_mat = mc_unit @ mc_unit.T
-            mc_med_r = float(np.median(mc_corr_mat[tri_r, tri_c]))
+            mc_med_r = float(np.nanmedian(mc_corr_mat[tri_r, tri_c]))
 
-            recording_stereotypy_r = float(np.clip(0.5 * cz_med_r + 0.5 * mc_med_r, 0.0, 1.0))
+            r_comb = 0.5 * cz_med_r + 0.5 * mc_med_r
+            recording_stereotypy_r = float(np.clip(r_comb if np.isfinite(r_comb) else 0.0, 0.0, 1.0))
 
     # 2. Macro vs fast periodicity medians
     if macro_list:
@@ -694,6 +749,7 @@ def verify_recording_sspe_differential(
 
     win_mean_sspe = mean_burst_sspe
     win_mean_art = mean_burst_art
+    win_mean_bg = max(0.0, 1.0 - mean_burst_sspe - mean_burst_art - mean_burst_non_sspe)
     win_mean_non_sspe = mean_burst_non_sspe
     win_frac_art = 0.0
     win_frac_non_sspe = 0.0
@@ -708,6 +764,7 @@ def verify_recording_sspe_differential(
             n_cls = win_probs.shape[1]
             win_mean_sspe = float(np.mean(win_probs[:, 0]))
             win_mean_art = float(np.mean(win_probs[:, 1])) if n_cls >= 2 else 0.0
+            win_mean_bg = float(np.mean(win_probs[:, 2])) if n_cls >= 3 else max(0.0, 1.0 - win_mean_sspe - win_mean_art)
             win_mean_non_sspe = float(np.mean(win_probs[:, 3])) if n_cls >= 4 else 0.0
             win_preds = np.argmax(win_probs, axis=1)
             win_frac_art = float(np.mean(win_preds == 1))
@@ -736,7 +793,7 @@ def verify_recording_sspe_differential(
         and float(context_summaries.get("fs", 0)) > 0
     ):
         duration_sec = float(context_summaries["n_samples"]) / float(context_summaries["fs"])
-    elif ts_list and max(ts_list) > 0.0:
+    elif ts_list and max(ts_list) >= 60.0:
         duration_sec = float(max(ts_list))
     burst_rate_per_min: float | None = (
         float(n_bursts) / max(duration_sec / 60.0, 1e-3)
@@ -853,6 +910,7 @@ def verify_recording_sspe_differential(
         "window_mean_p_sspe": float(win_mean_sspe),
         "window_mean_p_non_sspe": float(win_mean_non_sspe),
         "window_mean_p_artifact": float(win_mean_art),
+        "window_mean_p_background": float(win_mean_bg),
         "n_non_sspe_wins": int(n_non_sspe_wins),
         "top8_non_sspe_mean": float(top8_non_sspe_mean),
         "max_rolling_non_sspe": float(max_rolling_non_sspe),

@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
-from scipy.stats import kruskal, mannwhitneyu, spearmanr
+from scipy.stats import kruskal, mannwhitneyu, spearmanr, wilcoxon
 from sklearn.metrics import roc_auc_score, roc_curve
 
 from sspe_core.config import CLUSTER_ORDER, JABBOUR_STAGES
@@ -113,11 +113,20 @@ def _benjamini_hochberg(p_values: Sequence[float]) -> np.ndarray:
 
 
 def _cliffs_delta(x: np.ndarray, y: np.ndarray) -> tuple[float, str]:
-    """Compute Cliff's delta effect size and Romano et al. (2006) magnitude label."""
-    if len(x) == 0 or len(y) == 0:
+    """Compute exact Cliff's delta in O((N + M) log M) time and O(N + M) memory via searchsorted."""
+    x_arr = np.asarray(x, dtype=np.float64).ravel()
+    y_arr = np.asarray(y, dtype=np.float64).ravel()
+    x_arr = x_arr[np.isfinite(x_arr)]
+    y_arr = y_arr[np.isfinite(y_arr)]
+    nx = int(x_arr.size)
+    ny = int(y_arr.size)
+    if nx == 0 or ny == 0:
         return 0.0, "negligible"
-    diff = x[:, None] - y[None, :]
-    delta = float(np.mean(np.sign(diff)))
+    y_sorted = np.sort(y_arr)
+    n_less = np.searchsorted(y_sorted, x_arr, side="left")
+    n_le = np.searchsorted(y_sorted, x_arr, side="right")
+    n_greater = ny - n_le
+    delta = float((np.sum(n_less) - np.sum(n_greater)) / float(nx * ny))
     abs_d = abs(delta)
     if abs_d < 0.147:
         mag = "negligible"
@@ -520,6 +529,8 @@ def _parse_visit_identity(row: Any) -> tuple[str, pd.Timestamp | None, int | Non
         ts_try = pd.to_datetime(visit_date_str, errors="coerce")
         if pd.notna(ts_try):
             parsed_ts = pd.Timestamp(ts_try)
+            if parsed_ts.tzinfo is not None:
+                parsed_ts = parsed_ts.tz_localize(None)
 
     sess_ord: int | None = None
     if session_order_raw is not None and not pd.isna(session_order_raw):
@@ -556,6 +567,8 @@ def _parse_visit_identity(row: Any) -> tuple[str, pd.Timestamp | None, int | Non
             ts_try = pd.to_datetime(date_str, errors="coerce")
             if pd.notna(ts_try):
                 parsed_ts = pd.Timestamp(ts_try)
+                if parsed_ts.tzinfo is not None:
+                    parsed_ts = parsed_ts.tz_localize(None)
         visit_label = parsed_ts.strftime("%Y-%m-%d") if parsed_ts is not None else date_str
         return base_pat, parsed_ts, sess_ord, visit_label
 
@@ -841,12 +854,17 @@ def analyze_hmm_state_switching_mechanisms(df: pd.DataFrame, seed: int = 42) -> 
                 v = v[np.isfinite(v)]
                 if len(v) >= 10 and np.std(v[:-1]) > 1e-8 and np.std(v[1:]) > 1e-8:
                     r1 = float(np.corrcoef(v[:-1], v[1:])[0, 1])
-                    perm_v = rng.permutation(v)
-                    if np.std(perm_v[:-1]) > 1e-8 and np.std(perm_v[1:]) > 1e-8:
-                        r1s = float(np.corrcoef(perm_v[:-1], perm_v[1:])[0, 1])
-                        if np.isfinite(r1) and np.isfinite(r1s):
-                            lag1_real[col].append(r1)
-                            lag1_shuf[col].append(r1s)
+                    # Average over 25 shuffled permutations per patient for low-variance null expectation
+                    shuf_rs: list[float] = []
+                    for _ in range(25):
+                        perm_v = rng.permutation(v)
+                        if np.std(perm_v[:-1]) > 1e-8 and np.std(perm_v[1:]) > 1e-8:
+                            rv_s = float(np.corrcoef(perm_v[:-1], perm_v[1:])[0, 1])
+                            if np.isfinite(rv_s):
+                                shuf_rs.append(rv_s)
+                    if np.isfinite(r1) and shuf_rs:
+                        lag1_real[col].append(r1)
+                        lag1_shuf[col].append(float(np.mean(shuf_rs)))
 
     work["_is_degraded"] = np.where(work["_hmm_rank"] == 0, 0, np.where(work["_hmm_rank"] >= 1, 1, -1))
     valid_deg = work[work["_is_degraded"] >= 0]
@@ -876,11 +894,15 @@ def analyze_hmm_state_switching_mechanisms(df: pd.DataFrame, seed: int = 42) -> 
             c_arr = m_unstack.loc[paired_mask, 0].to_numpy(dtype=np.float64)
             d_arr = m_unstack.loc[paired_mask, 1].to_numpy(dtype=np.float64)
             if len(c_arr) >= 3:
-                try:
-                    _, p_val = mannwhitneyu(d_arr, c_arr, alternative="two-sided")
-                    p_f = float(p_val)
-                except ValueError:
+                diffs = d_arr - c_arr
+                if np.all(np.abs(diffs) <= 1e-12):
                     p_f = 1.0
+                else:
+                    try:
+                        _, p_val = wilcoxon(diffs, alternative="two-sided", zero_method="wilcox")
+                        p_f = float(p_val) if np.isfinite(p_val) else 1.0
+                    except ValueError:
+                        p_f = 1.0
                 delta, mag = _cliffs_delta(d_arr, c_arr)
                 rows.append(
                     {
@@ -929,11 +951,15 @@ def analyze_hmm_state_switching_mechanisms(df: pd.DataFrame, seed: int = 42) -> 
             continue
         r_arr = np.asarray(lag1_real[col], dtype=np.float64)
         s_arr = np.asarray(lag1_shuf[col], dtype=np.float64)
-        try:
-            _, p_l = mannwhitneyu(r_arr, s_arr, alternative="greater")
-            p_lf = float(p_l)
-        except ValueError:
+        diffs_l = r_arr - s_arr
+        if np.all(np.abs(diffs_l) <= 1e-12):
             p_lf = 1.0
+        else:
+            try:
+                _, p_l = wilcoxon(diffs_l, alternative="greater", zero_method="wilcox")
+                p_lf = float(p_l) if np.isfinite(p_l) else 1.0
+            except ValueError:
+                p_lf = 1.0
         temp_rows.append(
             {
                 "biomarker": lbl,
@@ -1087,28 +1113,8 @@ def correlate_clinical_metadata(
     clinical_numeric_cols: list[str] = []
     clinical_cat_cols: list[str] = []
 
-    if "Age_Years" in merged.columns and pd.to_numeric(merged["Age_Years"], errors="coerce").notna().sum() >= 5:
-        merged["Age_Years"] = pd.to_numeric(merged["Age_Years"], errors="coerce")
-        clinical_numeric_cols.append("Age_Years")
-        merged["Onset_Age_Group"] = pd.Series(
-            [
-                (
-                    np.nan
-                    if pd.isna(v)
-                    else ("Pediatric (<12y)" if float(v) < 12.0 else "Adolescent/Adult (>=12y)")
-                )
-                for v in merged["Age_Years"]
-            ],
-            index=merged.index,
-            dtype="object",
-        )
-        clinical_cat_cols.append("Onset_Age_Group")
-
-    if "Sex" in merged.columns:
-        valid_sex = merged["Sex"].astype(str).isin(["M", "F"])
-        if int(valid_sex.sum()) >= 6 and merged.loc[valid_sex, "Sex"].nunique() == 2:
-            clinical_cat_cols.append("Sex")
-
+    # Merge external metadata FIRST so externally supplied Age_Years / Sex are included in filtering
+    ext_added_cols: list[str] = []
     if metadata_df is not None and not metadata_df.empty and "Patient_ID" in metadata_df.columns:
         ext = metadata_df.copy()
         ext["Patient_ID_key"] = ext["Patient_ID"].astype(str).str.strip().str.upper()
@@ -1131,16 +1137,39 @@ def correlate_clinical_metadata(
             if ext_col in merged.columns:
                 merged[demo_c] = merged[ext_col].combine_first(merged[demo_c])
                 merged.drop(columns=[ext_col], inplace=True)
+        ext_added_cols = list(rename_map.values())
 
-        for col in rename_map.values():
-            if col in ("Age_Years", "Sex") or col not in merged.columns:
-                continue
-            num_s = pd.to_numeric(merged[col], errors="coerce")
-            if int(num_s.notna().sum()) >= 5 and num_s.nunique(dropna=True) >= 3:
-                merged[col] = num_s
-                clinical_numeric_cols.append(col)
-            elif 2 <= int(merged[col].dropna().nunique()) <= 5:
-                clinical_cat_cols.append(col)
+    if "Age_Years" in merged.columns and pd.to_numeric(merged["Age_Years"], errors="coerce").notna().sum() >= 5:
+        merged["Age_Years"] = pd.to_numeric(merged["Age_Years"], errors="coerce")
+        clinical_numeric_cols.append("Age_Years")
+        merged["Onset_Age_Group"] = pd.Series(
+            [
+                (
+                    np.nan
+                    if pd.isna(v)
+                    else ("Pediatric (<12y)" if float(v) < 12.0 else "Adolescent/Adult (>=12y)")
+                )
+                for v in merged["Age_Years"]
+            ],
+            index=merged.index,
+            dtype="object",
+        )
+        clinical_cat_cols.append("Onset_Age_Group")
+
+    if "Sex" in merged.columns:
+        valid_sex = merged["Sex"].astype(str).isin(["M", "F"])
+        if int(valid_sex.sum()) >= 6 and merged.loc[valid_sex, "Sex"].nunique() == 2:
+            clinical_cat_cols.append("Sex")
+
+    for col in ext_added_cols:
+        if col in ("Age_Years", "Sex") or col not in merged.columns:
+            continue
+        num_s = pd.to_numeric(merged[col], errors="coerce")
+        if int(num_s.notna().sum()) >= 5 and num_s.nunique(dropna=True) >= 3:
+            merged[col] = num_s
+            clinical_numeric_cols.append(col)
+        elif 2 <= int(merged[col].dropna().nunique()) <= 5:
+            clinical_cat_cols.append(col)
 
     default_bio = [
         "Peak_to_Peak_uV",
@@ -1291,6 +1320,15 @@ def build_differential_biomarker_atlas(
     with open(benchmark_report_path, "r", encoding="utf-8") as f:
         rep = json.load(f)
 
+    def _opt_float(val: Any) -> float:
+        if val is None:
+            return float("nan")
+        try:
+            fval = float(val)
+            return fval if np.isfinite(fval) else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
+
     rows: list[dict[str, Any]] = []
     for rec in rep.get("held_out_sspe", {}).get("recordings", []):
         rows.append(
@@ -1299,11 +1337,11 @@ def build_differential_biomarker_atlas(
                 "Cohort_Group": "SSPE (Held-Out)",
                 "Is_SSPE": 1,
                 "Verdict": str(rec.get("verdict", "")),
-                "SSPE_Score": float(rec.get("sspe_score", np.nan)),
-                "Mimic_Score": float(rec.get("mimic_score", np.nan)),
-                "Recording_Stereotypy_R": float(rec.get("recording_stereotypy_r", np.nan)),
-                "Macro_Periodicity_4_16s": float(rec.get("macro_periodicity_median", np.nan)),
-                "Fast_Rhythmicity_05_35hz": float(rec.get("fast_rhythmicity_median", np.nan)),
+                "SSPE_Score": _opt_float(rec.get("sspe_score")),
+                "Mimic_Score": _opt_float(rec.get("mimic_score")),
+                "Recording_Stereotypy_R": _opt_float(rec.get("recording_stereotypy_r")),
+                "Macro_Periodicity_4_16s": _opt_float(rec.get("macro_periodicity_median")),
+                "Fast_Rhythmicity_05_35hz": _opt_float(rec.get("fast_rhythmicity_median")),
                 "Window_Specificity": np.nan,
                 "FPR_Per_Hr": np.nan,
             }
@@ -1318,13 +1356,13 @@ def build_differential_biomarker_atlas(
                 "Cohort_Group": _classify_benchmark_subgroup(rid, grp),
                 "Is_SSPE": 0,
                 "Verdict": str(rec.get("verdict", "")),
-                "SSPE_Score": float(rec.get("sspe_score", np.nan)),
-                "Mimic_Score": float(rec.get("mimic_score", np.nan)),
-                "Recording_Stereotypy_R": float(rec.get("recording_stereotypy_r", np.nan)),
-                "Macro_Periodicity_4_16s": float(rec.get("macro_periodicity_median", np.nan)),
-                "Fast_Rhythmicity_05_35hz": float(rec.get("fast_rhythmicity_median", np.nan)),
-                "Window_Specificity": float(rec.get("window_specificity", np.nan)),
-                "FPR_Per_Hr": float(rec.get("fpr_per_hr", np.nan)),
+                "SSPE_Score": _opt_float(rec.get("sspe_score")),
+                "Mimic_Score": _opt_float(rec.get("mimic_score")),
+                "Recording_Stereotypy_R": _opt_float(rec.get("recording_stereotypy_r")),
+                "Macro_Periodicity_4_16s": _opt_float(rec.get("macro_periodicity_median")),
+                "Fast_Rhythmicity_05_35hz": _opt_float(rec.get("fast_rhythmicity_median")),
+                "Window_Specificity": _opt_float(rec.get("window_specificity")),
+                "FPR_Per_Hr": _opt_float(rec.get("fpr_per_hr")),
             }
         )
 
@@ -1416,8 +1454,14 @@ def build_differential_biomarker_atlas(
         ci_hi = float(np.percentile(boot_aucs, 97.5)) if boot_aucs else np.nan
         fpr, tpr, thr = roc_curve(y_true, score)
         youden = tpr - fpr
-        best_i = int(np.argmax(youden))
+        finite_idx = np.where(np.isfinite(thr))[0]
+        if finite_idx.size > 0:
+            best_i = int(finite_idx[int(np.argmax(youden[finite_idx]))])
+        else:
+            best_i = int(np.argmax(youden))
         best_thr = float(thr[best_i] if higher_is_sspe else -thr[best_i])
+        if not np.isfinite(best_thr):
+            best_thr = float(np.median(vals))
         sens_at = float(tpr[best_i])
         spec_at = float(1.0 - fpr[best_i])
 

@@ -51,36 +51,43 @@ def _inspect_edf_deid(edf_path: str) -> dict[str, Any]:
     """Extract strictly de-identified structural/hash diagnostics from EDF header (no PII stored/printed)."""
     rid = extract_patient_id(edf_path)
     raw = mne.io.read_raw_edf(edf_path, preload=False, verbose="ERROR")
-    md = raw.info.get("meas_date")
-    si = raw.info.get("subject_info") or {}
-    fn = str(si.get("first_name", "") or "").strip().lower()
-    ln = str(si.get("last_name", "") or "").strip().lower()
-    hid = str(si.get("his_id", "") or "").strip().lower()
-    bday = si.get("birthday")
-    sex_code = si.get("sex")
+    try:
+        md = raw.info.get("meas_date")
+        si = raw.info.get("subject_info") or {}
+        fn = str(si.get("first_name", "") or "").strip().lower()
+        ln = str(si.get("last_name", "") or "").strip().lower()
+        hid = str(si.get("his_id", "") or "").strip().lower()
+        bday = si.get("birthday")
+        sex_code = si.get("sex")
 
-    generic_tokens = {"", "x", "unknown", "none", "sspe", "patient", "child", "prof", "dr", "eeg", "test"}
-    fn_clean = fn not in generic_tokens and len(fn) >= 3
-    ln_clean = ln not in generic_tokens and len(ln) >= 3
-    has_id = fn_clean or ln_clean
-    tok = "|".join([fn, ln, hid, str(bday or ""), str(sex_code or "")])
-    anon_hash = "ANON_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10] if has_id else rid
-    # Stricter hash requiring birthday or both name fields non-generic
-    strict_has_id = (fn_clean and ln_clean) or (has_id and bday is not None)
-    strict_hash = "STRICT_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10] if strict_has_id else rid
+        generic_tokens = {"", "x", "unknown", "none", "sspe", "patient", "child", "prof", "dr", "eeg", "test"}
+        fn_clean = fn not in generic_tokens and len(fn) >= 3
+        ln_clean = ln not in generic_tokens and len(ln) >= 3
+        has_id = fn_clean or ln_clean
+        tok = "|".join([fn, ln, hid, str(bday or ""), str(sex_code or "")])
+        anon_hash = "ANON_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10] if has_id else rid
+        # Stricter hash requiring birthday or both name fields non-generic
+        strict_has_id = (fn_clean and ln_clean) or (has_id and bday is not None)
+        strict_hash = "STRICT_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10] if strict_has_id else rid
 
-    age = np.nan
-    bday_iso = None
-    if bday is not None:
-        bdate = bday if isinstance(bday, dt.date) else dt.date(*bday[:3])
-        bday_iso = bdate.isoformat()
-        if md is not None:
-            ca = (md.date() - bdate).days / 365.25
-            if 0.5 <= ca <= 85.0:
-                age = round(float(ca), 2)
+        age = np.nan
+        bday_iso = None
+        if bday is not None:
+            bdate = bday if isinstance(bday, dt.date) else dt.date(*bday[:3])
+            bday_iso = bdate.isoformat()
+            if md is not None:
+                ca = (md.date() - bdate).days / 365.25
+                if 0.5 <= ca <= 85.0:
+                    age = round(float(ca), 2)
 
-    has_ar = any("-ar" in c.lower() for c in raw.ch_names)
-    has_ref = any("-ref" in c.lower() for c in raw.ch_names)
+        has_ar = any("-ar" in c.lower() for c in raw.ch_names)
+        has_ref = any("-ref" in c.lower() for c in raw.ch_names)
+        sfreq = float(raw.info["sfreq"])
+        dur_sec = float(raw.times[-1])
+        n_ch = len(raw.ch_names)
+        ch_names = list(raw.ch_names)
+    finally:
+        raw.close()
     return {
         "Patient_ID": rid,
         "edf_path": edf_path,
@@ -93,9 +100,10 @@ def _inspect_edf_deid(edf_path: str) -> dict[str, Any]:
         "meas_date": md.strftime("%Y-%m-%d") if md is not None else None,
         "age_years": age,
         "sex_code": sex_code,
-        "sfreq": float(raw.info["sfreq"]),
-        "dur_sec": float(raw.times[-1]),
-        "n_ch": len(raw.ch_names),
+        "sfreq": sfreq,
+        "dur_sec": dur_sec,
+        "n_ch": n_ch,
+        "ch_names": ch_names,
         "ch_style": "AR" if has_ar else ("REF" if has_ref else "PLAIN"),
     }
 
@@ -512,27 +520,42 @@ def main() -> int:
     dropped_human = sorted(set(dropped_hdr["Patient_ID"]) & human_pids)
     print(f"Total dropped recordings: {len(dropped_hdr)} | Human-labelled files among dropped: {dropped_human}")
 
-    # Check compneuro log reasons for dropped recordings
-    log_path = Path("C:/Users/MrSus/.gemini/antigravity/brain/2781ba53-6e27-42be-b08b-a35cfb302f67/.system_generated/steps/1230/output.txt")
+    # Derive dropped recording reasons portably from EDF headers + persisted patient metadata (zero private paths)
+    from sspe_core.config import STANDARD_10_20
+    from sspe_core.preprocessing import clean_channel_name
+
+    meta_dir = _REPO_ROOT / "waveforms" / "_patient_meta"
     reasons: dict[str, int] = {}
     dropped_details = []
-    if log_path.exists():
-        log_txt = log_path.read_text(encoding="utf-8", errors="ignore")
-        for rid in sorted(dropped_hdr["Patient_ID"].tolist()):
-            reason = "RESUMED_0_BURSTS"
-            for line in log_txt.splitlines():
-                if f"Skipping '{rid}'" in line:
-                    reason = "MISSING_10_20_CHANNELS"
-                    break
-                if f"[Differential] {rid} ->" in line:
-                    m_v = line.split("verdict=")[1].split()[0] if "verdict=" in line else "UNKNOWN"
-                    reason = f"GATE_{m_v}"
-                    break
-                if f"No bursts detected above threshold" in line and rid in line:
-                    reason = "NO_BURSTS_ABOVE_050"
-                    break
-            reasons[reason] = reasons.get(reason, 0) + 1
-            dropped_details.append({"Patient_ID": rid, "reason": reason, "is_human_gt": rid in human_pids})
+    hdr_by_pid = {str(r["Patient_ID"]): r for _, r in dropped_hdr.iterrows()}
+    for rid in sorted(dropped_hdr["Patient_ID"].tolist()):
+        row = hdr_by_pid[rid]
+        reason = "NO_CONFIRMED_BURSTS_OR_REJECTED"
+        if pd.notna(row.get("error")):
+            reason = "EDF_READ_ERROR"
+        else:
+            raw_chs = row.get("ch_names") or []
+            cleaned = {clean_channel_name(c) for c in raw_chs}
+            missing_1020 = [c for c in STANDARD_10_20 if c not in cleaned]
+            if missing_1020:
+                reason = "MISSING_10_20_CHANNELS"
+            else:
+                meta_file = meta_dir / f"{rid}.json"
+                if meta_file.exists():
+                    try:
+                        mdata = json.loads(meta_file.read_text(encoding="utf-8"))
+                        verdict = str(mdata.get("differential_verdict") or mdata.get("verdict") or "").strip()
+                        n_b = int(mdata.get("n_bursts", 0))
+                        if verdict:
+                            reason = f"GATE_{verdict}"
+                        elif n_b == 0:
+                            reason = "NO_BURSTS_ABOVE_THRESHOLD"
+                    except Exception:
+                        pass
+                elif float(row.get("dur_sec", 0.0) or 0.0) < 10.0:
+                    reason = "TOO_SHORT_RECORDING"
+        reasons[reason] = reasons.get(reason, 0) + 1
+        dropped_details.append({"Patient_ID": rid, "reason": reason, "is_human_gt": rid in human_pids})
     print("Dropped recording breakdown:", reasons)
     report["attack7_dropped_recordings"] = {
         "n_dropped": len(dropped_hdr),

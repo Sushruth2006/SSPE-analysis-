@@ -8,10 +8,10 @@ Model / Variant & Val F1 & SSPE PR-AUC & SSPE ROC-AUC & 61-EEG ROC-AUC & Non-SSP
 \hline
 14D Physics-Only GBDT (Classical ML) & 0.793 & 0.785 & 0.632 & 0.982 & 99.62 & 0.1071 \\
 14D Physics-Only MLP & 0.865 & 0.781 & 0.639 & 0.983 & 98.40 & 0.1180 \\
-Waveform-Only Conformer (No FiLM) & 0.786 & 0.940 & 0.895 & 0.994 & 99.88 & 0.1728 \\
-FiLM-Conformer (No Adversarial GRL) & 0.850 & 0.940 & 0.904 & 0.995 & 99.97 & 0.1061 \\
-Full FiLM-Conformer + GRL (No TTA) & 0.899 & 0.949 & 0.919 & 0.996 & 99.77 & 0.0437 \\
-Full FiLM-Conformer + GRL + TTA (Proposed) & 0.902 & 0.950 & 0.919 & 0.996 & 99.77 & 0.0542 \\
+Waveform-Only CNN+Transformer (No FiLM) & 0.786 & 0.940 & 0.895 & 0.994 & 99.88 & 0.1728 \\
+CNN + FiLM-Transformer (No Adversarial GRL) & 0.850 & 0.940 & 0.904 & 0.995 & 99.97 & 0.1061 \\
+Full CNN + FiLM-Transformer + GRL (No TTA) & 0.899 & 0.949 & 0.919 & 0.996 & 99.77 & 0.0437 \\
+Full CNN + FiLM-Transformer + GRL + TTA (Proposed) & 0.902 & 0.950 & 0.919 & 0.996 & 99.77 & 0.0542 \\
 \hline
 \textbf{5-Fold CV (Mean $\pm$ SD)} & 0.804$\pm$0.069 & 0.946$\pm$0.008 & 0.907$\pm$0.010 & 0.995$\pm$0.001 & 99.90$\pm$0.08 & 0.1135$\pm$0.0382 \\
 \textbf{5-Fold Probability Ensemble} & -- & 0.947 & 0.910 & 0.995 & 99.92 & 0.1030 \\

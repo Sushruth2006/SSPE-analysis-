@@ -30,9 +30,11 @@ if str(_REPO_ROOT) not in sys.path:
 from sspe_core.stats import _benjamini_hochberg, aggregate_patient_level
 
 FORBIDDEN_PII_KEYWORDS: tuple[str, ...] = (
-    "patient_name", "full_name", "first_name", "last_name", "mrn", "uhid",
-    "phone", "mobile", "address", "dob", "birth_date", "email", "aadhaar", "ssn",
+    "patient_name", "full_name", "first_name", "last_name", "surname", "mrn", "uhid",
+    "hospital_id", "phone", "mobile", "address", "dob", "birth_date", "email", "aadhaar", "ssn",
 )
+
+FORBIDDEN_PII_EXACT: frozenset[str] = frozenset({"name", "patient", "initials", "contact"})
 
 EEG_BIOMARKERS: tuple[str, ...] = (
     "Aperiodic_1f_Exponent",
@@ -60,11 +62,16 @@ EEG_STAGE_TO_INT = {
     "Stage I (Early)": 1,
     "Stage II (Classic)": 2,
     "Stage III (Severe)": 3,
+    "Stage IV (Terminal)": 4,
 }
 
 
 def _check_no_pii_columns(cols: list[str]) -> None:
-    bad = [c for c in cols if any(k in c.lower() for k in FORBIDDEN_PII_KEYWORDS)]
+    bad = [
+        c for c in cols
+        if c.strip().lower() in FORBIDDEN_PII_EXACT
+        or any(k in c.lower() for k in FORBIDDEN_PII_KEYWORDS)
+    ]
     if bad:
         raise ValueError(f"Zero-PII Guard tripped! Remove personal identifier columns before running: {bad}")
 
@@ -119,7 +126,7 @@ def run_linkage(pat_u: pd.DataFrame, clin: pd.DataFrame) -> dict[str, Any]:
             eeg_st = merged["Clinical_Jabbour_Stage"].map(EEG_STAGE_TO_INT)
             m_k = st.notna() & eeg_st.notna()
             if int(m_k.sum()) >= 10:
-                st_clip = np.clip(st[m_k].to_numpy(dtype=int), 1, 3)
+                st_clip = np.clip(st[m_k].to_numpy(dtype=int), 1, 4)
                 stage_kappa = round(float(cohen_kappa_score(st_clip, eeg_st[m_k].to_numpy(dtype=int), weights="quadratic")), 4)
 
         for b_col in EEG_BIOMARKERS:
@@ -236,6 +243,7 @@ def main() -> int:
             )
     else:
         lines.append("No clinical numeric columns had `≥10` filled entries yet.")
+    Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_md).write_text("\n".join(lines), encoding="utf-8")
 
     # LaTeX Table 4 export

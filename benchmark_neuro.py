@@ -40,6 +40,7 @@ from sspe_core.preprocessing import (
     fast_block_max_sieve,
     load_and_preprocess_edf,
     parse_bids_events,
+    preprocess_mimic_array,
 )
 from sspe_core.runtime import InferenceEngine
 from sspe_core.staging import (
@@ -58,31 +59,8 @@ def _preprocess_mimic_array(
     data_uv: np.ndarray,
     cfg: SignalConfig,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Match `load_and_preprocess_edf` pre-LPF 30-70 Hz EMG + 0.5-30 Hz bandpass on mimic arrays."""
-    fs = float(cfg.fs)
-    nyquist = fs / 2.0
-    clean = np.nan_to_num(data_uv.astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
-
-    emg_hf_rms_uv: np.ndarray | None = None
-    hf_hi = min(70.0, nyquist - 2.0)
-    if fs >= 130.0 and hf_hi > 32.0 and clean.shape[1] > 32:
-        sos_hf = butter(4, [30.0 / nyquist, hf_hi / nyquist], btype="band", output="sos")
-        hf_sq = np.square(sosfiltfilt(sos_hf, clean, axis=1))
-        med_sq = np.median(hf_sq, axis=0)
-        win_rms = max(1, int(round(0.25 * fs)))
-        smooth_sq = uniform_filter1d(med_sq, size=win_rms, mode="nearest")
-        emg_hf_rms_uv = np.sqrt(np.maximum(smooth_sq, 0.0)).astype(np.float32)
-
-    h_freq = min(cfg.h_freq_hz, nyquist - 0.5) if nyquist > cfg.l_freq_hz + 1.0 else None
-    filtered = mne.filter.filter_data(
-        clean,
-        sfreq=fs,
-        l_freq=cfg.l_freq_hz,
-        h_freq=h_freq,
-        n_jobs=1,
-        verbose="ERROR",
-    )
-    return filtered, emg_hf_rms_uv
+    """Match `load_and_preprocess_edf` (pre-LPF EMG, 50 Hz notch, 0.5-30 Hz BP, and montage)."""
+    return preprocess_mimic_array(data_uv, cfg=cfg)
 
 
 def _sample_labeled_window_starts(
@@ -394,7 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--weights", type=str, default="sspe_transformer_v3.pth")
     parser.add_argument("--data-dir", type=str, default="data/train")
-    parser.add_argument("--manifest", type=str, default="splits/autolabel_manifest.json")
+    parser.add_argument("--manifest", type=str, default="splits/autolabel_manifest_v4.json")
     parser.add_argument("--benchmark-manifest", type=str, default="data/benchmarks/benchmark_manifest.json")
     parser.add_argument("--out-json", type=str, default="eval_results/benchmark_neuro_report.json")
     parser.add_argument("--device", type=str, choices=("auto", "gpu", "npu", "cpu", "cuda"), default="auto")

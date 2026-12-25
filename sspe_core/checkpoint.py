@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from pathlib import Path
 import subprocess
 from collections import OrderedDict
 from typing import Any, Mapping
 
+import numpy as np
 import torch
 
 from sspe_core.config import (
@@ -71,30 +73,77 @@ def infer_model_config_from_state_dict(state_dict: Mapping[str, torch.Tensor]) -
     )
 
 
+def _to_weights_only_safe(obj: Any) -> Any:
+    """Recursively convert NumPy scalars/arrays, Paths, and nested structures into `weights_only=True`-safe primitives."""
+    # Check NumPy scalar subclasses BEFORE Python builtins because np.float64 subclasses float!
+    if obj is None:
+        return None
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return _to_weights_only_safe(obj.tolist())
+    if isinstance(obj, (bool, int, float, str, bytes)):
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _to_weights_only_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_weights_only_safe(v) for v in obj]
+    if hasattr(obj, "item") and callable(obj.item):
+        try:
+            return _to_weights_only_safe(obj.item())
+        except Exception:
+            pass
+    return str(obj)
+
+
 def _sanitize_calibration(calibration: Mapping[str, Any] | None) -> dict[str, Any]:
     """Ensure calibration dict contains only weights_only-safe primitives."""
     if not calibration:
         return {"temperature": 1.0, "optimal_threshold": 0.40}
-    out: dict[str, Any] = {}
-    for k, v in calibration.items():
-        key = str(k)
-        if key == "class_bias" and v is not None:
-            out[key] = [float(x) for x in v]
-        elif isinstance(v, bool):
-            out[key] = bool(v)
-        elif isinstance(v, int):
-            out[key] = int(v)
-        elif isinstance(v, float):
-            out[key] = float(v)
-        elif hasattr(v, "tolist"):
-            out[key] = v.tolist()
-        else:
-            out[key] = v
+    out = _to_weights_only_safe(dict(calibration))
+    if out.get("class_bias") is not None:
+        out["class_bias"] = [float(x) for x in out["class_bias"]]
     if "temperature" not in out:
         out["temperature"] = 1.0
     if "optimal_threshold" not in out:
         out["optimal_threshold"] = 0.40
     return out
+
+
+def build_signal_config_from_meta(
+    meta: Mapping[str, Any] | None,
+    montage_override: str | None = None,
+) -> SignalConfig:
+    """Construct a `SignalConfig` honoring checkpoint `preprocessing_config` with optional montage override."""
+    pre = dict((meta or {}).get("preprocessing_config") or {})
+    kwargs: dict[str, Any] = {}
+    for field_name in (
+        "fs",
+        "l_freq_hz",
+        "h_freq_hz",
+        "notch_hz",
+        "window_sec",
+        "step_sec",
+        "broken_channel_uv",
+        "flat_channel_std_uv",
+        "iqr_floor_uv",
+        "montage_mode",
+    ):
+        if field_name in pre and pre[field_name] is not None:
+            kwargs[field_name] = pre[field_name]
+    if "lowcut_hz" in pre and "l_freq_hz" not in kwargs and pre["lowcut_hz"] is not None:
+        kwargs["l_freq_hz"] = pre["lowcut_hz"]
+    if "highcut_hz" in pre and "h_freq_hz" not in kwargs and pre["highcut_hz"] is not None:
+        kwargs["h_freq_hz"] = pre["highcut_hz"]
+    if montage_override is not None:
+        kwargs["montage_mode"] = str(montage_override)
+    return SignalConfig(**kwargs)
 
 
 def _default_class_map_for_count(num_classes: int) -> dict[str, int]:
@@ -140,22 +189,32 @@ def save_checkpoint(
         "schema_version": schema_ver,
         "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "git_commit": _get_git_commit(),
-        "model_config": m_cfg.to_dict(),
-        "preprocessing_config": s_cfg.to_dict(),
+        "model_config": _to_weights_only_safe(m_cfg.to_dict()),
+        "preprocessing_config": _to_weights_only_safe(s_cfg.to_dict()),
         "feature_schema": eff_feature_schema,
-        "class_map": eff_class_map,
+        "class_map": {str(k): int(v) for k, v in eff_class_map.items()},
         "patient_map": {str(k): int(v) for k, v in (patient_map or {}).items()},
         "calibration": _sanitize_calibration(calibration),
-        "metrics": dict(metrics or {}),
+        "metrics": _to_weights_only_safe(dict(metrics or {})),
         "epoch": int(epoch) if epoch is not None else None,
         "state_dict": model.state_dict(),
     }
 
-    out_dir = os.path.dirname(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    out_dir = os.path.dirname(abs_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    torch.save(payload, path)
-    return os.path.abspath(path)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, abs_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return abs_path
 
 
 def load_checkpoint(

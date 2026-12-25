@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sspe-transformer"
-version = "2.0.0"
-description = "Multimodal FiLM-Gated Conformer & Computational Neurology Suite for Subacute Sclerosing Panencephalitis (SSPE)"
+version = "3.0.0"
+description = "Multimodal Multi-Scale CNN + FiLM-Gated Transformer & Computational Neurology Suite for Subacute Sclerosing Panencephalitis (SSPE)"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -14,12 +14,14 @@ dependencies = [
     "scipy>=1.14.0",
     "pandas>=2.2.0",
     "mne>=1.9.0",
+    "edfio>=0.4.0",
     "scikit-learn>=1.6.0",
     "numba>=0.61.0",
     "hmmlearn>=0.3.3",
     "pacmap>=0.8.0",
     "joblib>=1.4.0",
     "pyarrow>=18.0.0",
+    "requests>=2.31.0",
     "tqdm>=4.66.0",
     "matplotlib>=3.9.0",
 ]
@@ -34,14 +36,17 @@ viz = [
     "streamlit>=1.45.0",
     "plotly>=6.0.0",
     "networkx>=3.4.0",
-    "statsmodels>=0.14.0",
+]
+export = [
+    "weasyprint>=62.0",
+    "kaleido>=0.2.1",
 ]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.8.0",
 ]
 all = [
-    "sspe-transformer[npu,viz,dev]",
+    "sspe-transformer[npu,viz,export,dev]",
 ]
 
 [tool.setuptools.packages.find]

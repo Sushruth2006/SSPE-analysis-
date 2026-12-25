@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 import warnings
 from typing import Any, Sequence
 
@@ -19,12 +20,14 @@ logger = logging.getLogger("sspe_core.runtime")
 
 
 def softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
-    """Numerically stable NumPy softmax with optional temperature scaling."""
+    """Numerically stable NumPy softmax with optional temperature scaling and non-finite guard."""
     temp = max(float(temperature), 1e-6)
-    scaled = logits.astype(np.float64, copy=False) / temp
+    clean = np.nan_to_num(np.asarray(logits, dtype=np.float64), nan=0.0, posinf=50.0, neginf=-50.0)
+    scaled = clean / temp
     shifted = scaled - np.max(scaled, axis=-1, keepdims=True)
     exp_vals = np.exp(shifted)
-    return (exp_vals / np.sum(exp_vals, axis=-1, keepdims=True)).astype(np.float32)
+    denom = np.maximum(np.sum(exp_vals, axis=-1, keepdims=True), 1e-12)
+    return (exp_vals / denom).astype(np.float32)
 
 
 def _compute_model_hash(
@@ -35,9 +38,11 @@ def _compute_model_hash(
     cond_dim: int,
 ) -> str:
     hasher = hashlib.sha256()
+    log1p_idx = tuple(getattr(model.film_gating, "log1p_indices", ()))
     header = (
         f"bs={batch_size}|c={num_channels}|t={window_samples}|"
-        f"cond={cond_dim}|cls={model.config.num_clinical_classes}|norm={model.config.norm_mode}"
+        f"cond={cond_dim}|cls={model.config.num_clinical_classes}|"
+        f"nhead={model.config.nhead}|norm={model.config.norm_mode}|log1p={log1p_idx}"
     ).encode("utf-8")
     hasher.update(header)
     for name, tensor in sorted(model.state_dict().items()):
@@ -94,6 +99,7 @@ class InferenceEngine:
         self.compiled_model: Any = None
         self.infer_queue: Any = None
         self.onnx_path: str | None = None
+        self._ov_lock = threading.Lock()
 
         if enable_openvino:
             self._init_openvino()
@@ -109,33 +115,42 @@ class InferenceEngine:
         dummy_phys = torch.zeros(bs, cond_dim, dtype=torch.float32)
 
         os.makedirs(os.path.dirname(onnx_path), exist_ok=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            try:
-                torch.onnx.export(
-                    flat_model,
-                    (dummy_x, dummy_phys),
-                    onnx_path,
-                    export_params=True,
-                    opset_version=18,
-                    do_constant_folding=True,
-                    external_data=False,
-                    input_names=["eeg_window", "physics_features"],
-                    output_names=["clinical_out", "latent_out"],
-                )
-            except Exception:
-                # Fallback to legacy TorchScript-based exporter if dynamo=True splits external data
-                torch.onnx.export(
-                    flat_model,
-                    (dummy_x, dummy_phys),
-                    onnx_path,
-                    export_params=True,
-                    opset_version=17,
-                    do_constant_folding=True,
-                    dynamo=False,
-                    input_names=["eeg_window", "physics_features"],
-                    output_names=["clinical_out", "latent_out"],
-                )
+        tmp_onnx = f"{onnx_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                try:
+                    torch.onnx.export(
+                        flat_model,
+                        (dummy_x, dummy_phys),
+                        tmp_onnx,
+                        export_params=True,
+                        opset_version=18,
+                        do_constant_folding=True,
+                        external_data=False,
+                        input_names=["eeg_window", "physics_features"],
+                        output_names=["clinical_out", "latent_out"],
+                    )
+                except Exception:
+                    # Fallback to legacy TorchScript-based exporter if dynamo=True splits external data
+                    torch.onnx.export(
+                        flat_model,
+                        (dummy_x, dummy_phys),
+                        tmp_onnx,
+                        export_params=True,
+                        opset_version=17,
+                        do_constant_folding=True,
+                        dynamo=False,
+                        input_names=["eeg_window", "physics_features"],
+                        output_names=["clinical_out", "latent_out"],
+                    )
+            os.replace(tmp_onnx, onnx_path)
+        finally:
+            if os.path.exists(tmp_onnx):
+                try:
+                    os.remove(tmp_onnx)
+                except OSError:
+                    pass
 
     def _init_openvino(self) -> None:
         try:
@@ -169,7 +184,18 @@ class InferenceEngine:
         core = ov.Core()
         core.set_property({"CACHE_DIR": hash_cache_dir})
         available = set(core.available_devices)
-        ov_model = core.read_model(onnx_path)
+        try:
+            ov_model = core.read_model(onnx_path)
+        except Exception as exc:
+            logger.warning("Cached ONNX read failed (%s); re-exporting once.", exc)
+            try:
+                self._export_single_file_onnx(onnx_path)
+                self.model.to(self.pt_device)
+                ov_model = core.read_model(onnx_path)
+            except Exception as exc2:
+                logger.warning("ONNX re-export failed (%s); falling back to PyTorch.", exc2)
+                self.model.to(self.pt_device)
+                return
 
         for dev in self.inf_cfg.device_order:
             if dev not in available:
@@ -215,27 +241,28 @@ class InferenceEngine:
             latent = np.asarray(request.get_tensor(out1).data, dtype=np.float32).copy()
             results[chunk_idx] = (logits, latent)
 
-        self.infer_queue.set_callback(_callback)
-
-        for chunk_idx in range(n_chunks):
-            s = chunk_idx * bs
-            e = min(s + bs, total)
-            chunk_x = norm_windows[s:e]
-            chunk_p = phys_features[s:e]
-            cur_len = e - s
-            if cur_len < bs:
-                pad = bs - cur_len
-                chunk_x = np.pad(chunk_x, ((0, pad), (0, 0), (0, 0)))
-                chunk_p = np.pad(chunk_p, ((0, pad), (0, 0)))
-            self.infer_queue.start_async(
-                {
-                    0: np.ascontiguousarray(chunk_x, dtype=np.float32),
-                    1: np.ascontiguousarray(chunk_p, dtype=np.float32),
-                },
-                userdata=chunk_idx,
-            )
-
-        self.infer_queue.wait_all()
+        with self._ov_lock:
+            self.infer_queue.set_callback(_callback)
+            try:
+                for chunk_idx in range(n_chunks):
+                    s = chunk_idx * bs
+                    e = min(s + bs, total)
+                    chunk_x = norm_windows[s:e]
+                    chunk_p = phys_features[s:e]
+                    cur_len = e - s
+                    if cur_len < bs:
+                        pad = bs - cur_len
+                        chunk_x = np.pad(chunk_x, ((0, pad), (0, 0), (0, 0)))
+                        chunk_p = np.pad(chunk_p, ((0, pad), (0, 0)))
+                    self.infer_queue.start_async(
+                        {
+                            0: np.ascontiguousarray(chunk_x, dtype=np.float32),
+                            1: np.ascontiguousarray(chunk_p, dtype=np.float32),
+                        },
+                        userdata=chunk_idx,
+                    )
+            finally:
+                self.infer_queue.wait_all()
 
         for chunk_idx in range(n_chunks):
             s = chunk_idx * bs

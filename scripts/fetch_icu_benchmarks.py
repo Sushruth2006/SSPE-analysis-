@@ -97,13 +97,13 @@ def _download_file(filename: str, dst: Path, log: logging.Logger) -> Path:
         return dst
     url = f"{ZENODO_BASE}{filename}?download=1"
     tmp = dst.with_suffix(dst.suffix + ".part")
-    sess = _create_session()
-    with sess.get(url, stream=True, timeout=90) as resp:
-        resp.raise_for_status()
-        with open(tmp, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if chunk:
-                    f.write(chunk)
+    with _create_session() as sess:
+        with sess.get(url, stream=True, timeout=90) as resp:
+            resp.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
     os.replace(tmp, dst)
     log.info("  [OK]   %s downloaded (%.1f MB)", dst.name, dst.stat().st_size / (1024 * 1024))
     return dst
@@ -235,7 +235,8 @@ def main() -> int:
             "clinical_note": clinical_note,
             "duration_sec": round(dur_sec, 1),
             "orig_sfreq": float(meta.get("orig_sfreq", 256.0)),
-            "interpolated_channels": list(meta.get("interpolated_channels", [])),
+            "interpolated_channels": list(meta.get("bad_channels", [])) if meta.get("interpolated") else [],
+            "bad_channels": list(meta.get("bad_channels", [])),
             **ev_stats,
         }
         records.append(rec_info)

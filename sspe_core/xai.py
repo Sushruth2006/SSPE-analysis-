@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -26,6 +26,8 @@ def compute_attention_rollout_and_film(
     x_norm: np.ndarray | torch.Tensor,
     phys_vec: np.ndarray | torch.Tensor,
     fs: int = 256,
+    temperature: float = 1.0,
+    class_bias: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Compute 3-layer Transformer Attention Rollout saliency (upsampled to raw EEG length and
@@ -77,6 +79,14 @@ def compute_attention_rollout_and_film(
         phys_t = phys_t.unsqueeze(0)
     elif phys_t.ndim != 2:
         raise ValueError(f"Expected `phys_vec` with 1 or 2 dims; got shape {tuple(phys_t.shape)}.")
+
+    model_cond_dim = int(getattr(getattr(model, "config", None), "cond_dim", phys_t.shape[-1]))
+    if phys_t.shape[-1] > model_cond_dim:
+        phys_t = phys_t[:, :model_cond_dim]
+    elif phys_t.shape[-1] < model_cond_dim:
+        raise ValueError(
+            f"Expected `phys_vec` with at least {model_cond_dim} dims; got {phys_t.shape[-1]}."
+        )
 
     n_samples = int(x_t.shape[-1])
     was_training = bool(model.training)
@@ -140,7 +150,13 @@ def compute_attention_rollout_and_film(
     gamma_vec = film_attr["gamma"][0].detach().cpu().numpy().astype(np.float32)
     beta_vec = film_attr["beta"][0].detach().cpu().numpy().astype(np.float32)
 
-    probs_t = torch.softmax(clinical_logits[0].detach().float().cpu(), dim=-1)
+    logits_1d = clinical_logits[0].detach().float().cpu()
+    if class_bias is not None:
+        bias_t = torch.as_tensor(class_bias, dtype=torch.float32).ravel()
+        if bias_t.numel() == logits_1d.numel():
+            logits_1d = logits_1d + bias_t
+    temp = max(float(temperature), 1e-6)
+    probs_t = torch.softmax(logits_1d / temp, dim=-1)
     probs_np = probs_t.numpy().astype(np.float32)
 
     return {
@@ -192,7 +208,9 @@ def _integrate_fhn(
         raise RuntimeError(f"FHN ODE integration failed: {sol.message}")
 
     v_trace = sol.y[0].astype(np.float64, copy=False)
-    return v_trace - float(np.median(v_trace[:baseline_samples]))
+    del baseline_samples
+    # Subtract exact analytical resting equilibrium so active-window fitting never leaks action potential into baseline
+    return v_trace - _FHN_V_REST
 
 
 def fit_fitzhugh_nagumo(
@@ -323,8 +341,8 @@ def fit_fitzhugh_nagumo(
         w_fit, ts_fit, amp_fit, off_fit = (float(v) for v in opt.x)
         v_final = _integrate_fhn(t_sec, t_drive, w_fit, ts_fit, baseline_samples)
     else:
-        w_fit = float(w_ei)
-        ts_fit = float(time_scale)
+        w_fit = w_ei_init
+        ts_fit = ts_init
         amp_fit = max_abs_real / v_init_max
         off_fit = offset_init
         v_final = v_init
