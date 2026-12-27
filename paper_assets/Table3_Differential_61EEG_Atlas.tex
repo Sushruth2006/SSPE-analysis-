@@ -1,6 +1,6 @@
 \begin{table*}[t]
 \centering
-\caption{Multi-Cohort Differential Diagnosis Performance Across 61 Untouched Held-Out Clinical EEGs (10 Cohorts) and 16 Zero-Shot Unseen Real Hospital ICU EEGs ($\approx$17 Hours, Helsinki NICU CC-BY-4.0, Unified Average Reference).}
+\caption{Multi-Cohort Differential Diagnosis Performance Across 61 Untouched Held-Out Clinical EEGs (10 Cohorts), 16 Zero-Shot Real Hospital ICU EEGs ($\approx$17 Hours, Helsinki NICU CC-BY-4.0), and 44 Zero-Shot Temple University Hospital (TUH) Clinical EEGs ($\approx$12.5 Hours, TUEV/TUSZ/TUSL; Unified Average Reference).}
 \label{tab:differential_61}
 \begin{tabular}{lcccccc}
 \hline
@@ -17,9 +17,15 @@ Frontotemporal Dementia (OpenNeuro 500Hz) & 4 & 100.0 & 0.154 & 0.200 & 0.061 & 
 Elderly Controls (OpenNeuro 500Hz) & 4 & 100.0 & 0.069 & 0.168 & 0.000 & 100.00 \\
 Neurological Mimics (6) & 6 & 100.0 & 0.054 & 0.589 & 0.000 & 100.00 \\
 \hline
-\multicolumn{7}{l}{\textit{Zero-Shot Out-of-Domain Stress Test --- Real Hospital ICU EEGs (Never Seen in Training; 0/16 Called CONFIRMED\_SSPE):}} \\
+\multicolumn{7}{l}{\textit{Zero-Shot Out-of-Domain Stress Test --- Helsinki University Hospital ICU (Never Seen in Training; 0/16 Called CONFIRMED\_SSPE):}} \\
 Real ICU: Severe HIE / Cerebral Edema (Helsinki) & 8 & 87.5 & 0.384 & 0.506 & 0.049 & 92.78 \\
 Real ICU: Meningitis / Sepsis / Stroke / Seizure (Helsinki) & 8 & 62.5 & 0.430 & 0.455 & 0.124 & 87.16 \\
+\hline
+\multicolumn{7}{l}{\textit{Zero-Shot Out-of-Domain Stress Test --- Temple University Hospital (TUH, Never Seen in Training; 0/44 Called CONFIRMED\_SSPE):}} \\
+TUH TUEV: Generalized Periodic Discharges (GPED) & 11 & 100.0 & 0.299 & 0.563 & 0.107 & 84.88 \\
+TUH TUEV: Lateralized Periodic / Spike-Wave (PLED/SPSW) & 10 & 100.0 & 0.343 & 0.539 & 0.121 & 86.46 \\
+TUH TUSZ: Adult/Pediatric Seizures (ABSZ/TCSZ/GNSZ/FNSZ) & 13 & 76.9 & 0.395 & 0.516 & 0.035 & 92.42 \\
+TUH TUSL: Diffuse Encephalopathy Slowing & 10 & 90.0 & 0.282 & 0.199 & 0.000 & 77.92 \\
 \hline
 \end{tabular}
 \end{table*}

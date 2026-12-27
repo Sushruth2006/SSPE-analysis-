@@ -550,3 +550,41 @@ def test_deid_hash_and_clinical_linkage_and_rater_mask() -> None:
     ev_r2 = pd.DataFrame({"center": [11.0, 20.0, 500.0]})
     kept = mod_k._filter_events_to_intervals(ev_r2, spans)
     assert len(kept) == 2
+
+
+def test_tuh_benchmark_parsers_and_payload_dedup(tmp_path: Path) -> None:
+    """Verify TUH TUEV/TUSZ parsers and post-header EDF waveform payload deduplication."""
+    import importlib.util
+
+    spec_t = importlib.util.spec_from_file_location(
+        "benchmark_tuh_mimics", Path(__file__).resolve().parent.parent / "scripts" / "benchmark_tuh_mimics.py"
+    )
+    assert spec_t and spec_t.loader
+    mod_t = importlib.util.module_from_spec(spec_t)
+    spec_t.loader.exec_module(mod_t)
+
+    rec_p = tmp_path / "sample.rec"
+    rec_p.write_text("0,10.0,11.0,2\n1,10.5,11.5,2\n2,20.0,22.0,6\n", encoding="utf-8")
+    df_rec = mod_t.parse_tuev_rec_to_events_df(rec_p, dur_s=60.0)
+    assert len(df_rec) == 2
+    assert set(df_rec["label"].tolist()) == {2, 3}
+
+    csv_p = tmp_path / "sample.csv"
+    csv_p.write_text(
+        "# duration = 60.0 secs\nchannel,start_time,stop_time,label,confidence\n"
+        "FP1-F7,5.0,15.0,gnsz,1.0\nF7-T3,6.0,16.0,gnsz,1.0\nFP1-F7,20.0,40.0,bckg,1.0\n",
+        encoding="utf-8",
+    )
+    df_csv = mod_t.parse_tuh_csv_to_events_df(csv_p, dur_s=60.0)
+    assert len(df_csv) == 2
+    assert set(df_csv["label"].tolist()) == {2, 3}
+
+    # Two EDFs with DIFFERENT headers (different session IDs) but IDENTICAL post-header signal bytes
+    payload = b"\x12\x34\x56\x78" * 512
+    hdr1 = b"0       SESSION_A".ljust(184, b" ") + b"256     " + b" " * 64
+    hdr2 = b"0       SESSION_B".ljust(184, b" ") + b"256     " + b" " * 64
+    edf1 = tmp_path / "a.edf"
+    edf2 = tmp_path / "b.edf"
+    edf1.write_bytes(hdr1 + payload)
+    edf2.write_bytes(hdr2 + payload)
+    assert mod_t._edf_signal_payload_hash(edf1) == mod_t._edf_signal_payload_hash(edf2)

@@ -36,11 +36,12 @@ All shared preprocessing, biophysical feature extraction, neural architecture, h
   .\.venv\Scripts\python.exe train.py --warm-start sspe_transformer_v3.pth --epochs 5 --out-weights sspe_transformer_v3.pth
   .\.venv\Scripts\python.exe train.py --calibrate-only sspe_transformer_v3.pth --out-weights sspe_transformer_v3.pth
   ```
-- **Clinical Evaluation & Differential Diagnosis Suite (`evalmetric.py`, `benchmark_neuro.py`, `scripts/benchmark_icu_mimics.py`):**
+- **Clinical Evaluation & Differential Diagnosis Suite (`evalmetric.py`, `benchmark_neuro.py`, `scripts/benchmark_icu_mimics.py`, `scripts/benchmark_tuh_mimics.py`):**
   ```powershell
   .\.venv\Scripts\python.exe evalmetric.py --weights sspe_transformer_v3.pth
   .\.venv\Scripts\python.exe benchmark_neuro.py --weights sspe_transformer_v3.pth --out-json eval_results/benchmark_neuro_report.json
   .\.venv\Scripts\python.exe scripts\benchmark_icu_mimics.py --weights sspe_transformer_v3.pth
+  .\.venv\Scripts\python.exe scripts\benchmark_tuh_mimics.py --weights sspe_transformer_v3.pth
   ```
 - **Cohort Extraction with `--resume` & Differential Gating (`compneuro.py`):**
   ```powershell

@@ -781,12 +781,20 @@ def write_latex_tables_and_tripod(
     t2_lines.extend(["\\hline", "\\end{tabular}", "\\end{table*}"])
     (out_dir / "Table2_Ablation_and_5FoldCV.tex").write_text("\n".join(t2_lines), encoding="utf-8")
 
-    # Table 3: 10-Cohort 61-EEG Differential Biomarker Atlas + Optional Zero-Shot Real Hospital ICU Stress Test
+    # Table 3: 10-Cohort 61-EEG Differential Biomarker Atlas + Optional Zero-Shot Real Hospital ICU & TUH Stress Tests
     gs = atlas["group_summary_df"]
+    tuh_rep_p = _REPO_ROOT / "eval_results" / "tuh_mimics_report.json"
+    t3_cap = (
+        "Multi-Cohort Differential Diagnosis Performance Across 61 Untouched Held-Out Clinical EEGs (10 Cohorts), "
+        "16 Zero-Shot Real Hospital ICU EEGs ($\\approx$17 Hours, Helsinki NICU CC-BY-4.0), and "
+        "44 Zero-Shot Temple University Hospital (TUH) Clinical EEGs ($\\approx$12.5 Hours, TUEV/TUSZ/TUSL; Unified Average Reference)."
+        if tuh_rep_p.exists()
+        else "Multi-Cohort Differential Diagnosis Performance Across 61 Untouched Held-Out Clinical EEGs (10 Cohorts) and 16 Zero-Shot Unseen Real Hospital ICU EEGs ($\\approx$17 Hours, Helsinki NICU CC-BY-4.0, Unified Average Reference)."
+    )
     t3_lines = [
         "\\begin{table*}[t]",
         "\\centering",
-        "\\caption{Multi-Cohort Differential Diagnosis Performance Across 61 Untouched Held-Out Clinical EEGs (10 Cohorts) and 16 Zero-Shot Unseen Real Hospital ICU EEGs ($\\approx$17 Hours, Helsinki NICU CC-BY-4.0, Unified Average Reference).}",
+        f"\\caption{{{t3_cap}}}",
         "\\label{tab:differential_61}",
         "\\begin{tabular}{lcccccc}",
         "\\hline",
@@ -805,7 +813,7 @@ def write_latex_tables_and_tripod(
     if icu_rep_p.exists():
         icu_rep = json.loads(icu_rep_p.read_text(encoding="utf-8"))
         t3_lines.append("\\hline")
-        t3_lines.append("\\multicolumn{7}{l}{\\textit{Zero-Shot Out-of-Domain Stress Test --- Real Hospital ICU EEGs (Never Seen in Training; 0/16 Called CONFIRMED\\_SSPE):}} \\\\")
+        t3_lines.append("\\multicolumn{7}{l}{\\textit{Zero-Shot Out-of-Domain Stress Test --- Helsinki University Hospital ICU (Never Seen in Training; 0/16 Called CONFIRMED\\_SSPE):}} \\\\")
         icu_names = {
             "ICU_HIE_Severe": "Real ICU: Severe HIE / Cerebral Edema (Helsinki)",
             "ICU_Infection_Stroke_Seizure": "Real ICU: Meningitis / Sepsis / Stroke / Seizure (Helsinki)",
@@ -817,6 +825,30 @@ def write_latex_tables_and_tripod(
                 f"{icu_names.get(sg_k, sg_k.replace('_', ' '))} & {int(sg_d['n_recordings'])} & "
                 f"{sg_d['recording_specificity']*100:.1f} & {sg_d['median_sspe_score']:.3f} & "
                 f"{sg_d['median_mimic_score']:.3f} & {med_st:.3f} & {sg_d['mean_window_specificity']*100:.2f} \\\\"
+            )
+    if tuh_rep_p.exists():
+        tuh_rep = json.loads(tuh_rep_p.read_text(encoding="utf-8"))
+        n_tuh = int(tuh_rep.get("n_recordings", 0))
+        n_tuh_cfp = int(tuh_rep.get("n_confirmed_sspe", 0))
+        t3_lines.append("\\hline")
+        t3_lines.append(
+            f"\\multicolumn{{7}}{{l}}{{\\textit{{Zero-Shot Out-of-Domain Stress Test --- Temple University Hospital (TUH, Never Seen in Training; {n_tuh_cfp}/{n_tuh} Called CONFIRMED\\_SSPE):}}}} \\\\"
+        )
+        tuh_names = {
+            "TUH_TUEV_GPED": "TUH TUEV: Generalized Periodic Discharges (GPED)",
+            "TUH_TUEV_PLED_SPSW": "TUH TUEV: Lateralized Periodic / Spike-Wave (PLED/SPSW)",
+            "TUH_TUSZ_Seizure": "TUH TUSZ: Adult/Pediatric Seizures (ABSZ/TCSZ/GNSZ/FNSZ)",
+            "TUH_TUSL_Slowing": "TUH TUSL: Diffuse Encephalopathy Slowing",
+        }
+        for sg_k in ("TUH_TUEV_GPED", "TUH_TUEV_PLED_SPSW", "TUH_TUSZ_Seizure", "TUH_TUSL_Slowing"):
+            sg_d = tuh_rep.get("subgroup_summary", {}).get(sg_k)
+            if not sg_d:
+                continue
+            t3_lines.append(
+                f"{tuh_names.get(sg_k, sg_k)} & {int(sg_d['n_recordings'])} & "
+                f"{sg_d['recording_specificity']*100:.1f} & {sg_d['median_sspe_score']:.3f} & "
+                f"{sg_d['median_mimic_score']:.3f} & {sg_d['median_stereotypy_r']:.3f} & "
+                f"{sg_d['mean_window_specificity']*100:.2f} \\\\"
             )
     t3_lines.extend(["\\hline", "\\end{tabular}", "\\end{table*}"])
     (out_dir / "Table3_Differential_61EEG_Atlas.tex").write_text("\n".join(t3_lines), encoding="utf-8")
@@ -866,6 +898,26 @@ def write_latex_tables_and_tripod(
             f"(`{icu_win_spec:.2f}%` mean win. spec., Differential Margin ROC-AUC = `{icu_auc:.4f}` vs held-out SSPE)."
         )
 
+    tuh_txt = ""
+    if tuh_rep_p.exists():
+        tuh_d = json.loads(tuh_rep_p.read_text(encoding="utf-8"))
+        n_tuh = int(tuh_d.get("n_recordings", 0))
+        n_tuh_cfp = int(tuh_d.get("n_confirmed_sspe", 0))
+        n_tuh_rej = int(tuh_d.get("n_rejected", 0))
+        tuh_hrs = float(tuh_d.get("total_hours", 0.0))
+        tuh_ws = float(tuh_d.get("mean_window_specificity", 0.0)) * 100.0
+        tuh_m_auc = float((tuh_d.get("vs_heldout_sspe_roc") or {}).get("differential_margin_roc_auc", float("nan")))
+        gped_d = (tuh_d.get("subgroup_summary") or {}).get("TUH_TUEV_GPED", {})
+        pled_d = (tuh_d.get("subgroup_summary") or {}).get("TUH_TUEV_PLED_SPSW", {})
+        tuh_txt = (
+            f" **Zero-Shot Temple University Hospital (TUH) External Validation ({n_tuh} waveform-deduplicated EEGs, {tuh_hrs:.1f} hrs across TUEV v2.0.1 / TUSZ v2.0.6 / TUSL v2.0.1; 3 hidden TUEV eval duplicates removed via post-header SHA-256):** "
+            f"`{n_tuh - n_tuh_cfp}/{n_tuh} ({(1.0 - n_tuh_cfp / max(n_tuh, 1)) * 100.0:.1f}%)` `CONFIRMED_SSPE` specificity, "
+            f"`{n_tuh_rej}/{n_tuh} ({(n_tuh_rej / max(n_tuh, 1)) * 100.0:.1f}%)` full rejection zero-shot "
+            f"incl. **`{gped_d.get('n_rejected', 0)}/{gped_d.get('n_recordings', 0)}` (`{gped_d.get('recording_specificity', 0)*100:.1f}%`) on real hospital GPEDs** "
+            f"and **`{pled_d.get('n_rejected', 0)}/{pled_d.get('n_recordings', 0)}` (`{pled_d.get('recording_specificity', 0)*100:.1f}%`) on PLEDs/SPSW** "
+            f"(`{tuh_ws:.2f}%` mean win. spec., Differential Margin ROC-AUC = `{tuh_m_auc:.4f}` vs held-out SSPE)."
+        )
+
     n_tests_discovered = sum(
         1
         for tf in (_REPO_ROOT / "tests").glob("test_*.py")
@@ -884,13 +936,13 @@ def write_latex_tables_and_tripod(
 |---|---|---|---|
 | **1–2** | Title & Abstract | Identify study as AI prediction/diagnostic development + multi-cohort validation | Ready: 4-class 14D Multi-Scale CNN + FiLM-Gated Transformer (`RadermeckerTransformer`) + biophysical differential gate for SSPE Radermecker complex detection across {n_unique_pats} unique SSPE subjects & {n_tot_61} held-out clinical EEGs (10 cohorts). |
 | **3a–3b** | Background & Objectives | Clinical rationale & intended clinical use | Automated detection of periodic Radermecker complexes, differential exclusion of epilepsy/dementia/encephalopathy mimics, and scale-invariant quantitative staging (FOOOF $1/f$, Double-Banana BSI, Delta wPLI). |
-| **4a–4b** | Data Sources & Ethics | Study dates, hospital site, IRB approval/waiver | **[AUTHOR TO COMPLETE: Institutional Ethics / IRB protocol number, hospital name, acquisition date range, Dyken diagnostic criteria]**; De-identified clinical linkage template ready at `clinical_metadata/clinical_metadata_template.csv` (`{n_unique_pats}` subjects); External public datasets: PhysioNet Siena Epilepsy (10 pts), OpenNeuro `ds004504` AD/FTD/Controls (32 pts), RepOD Schizophrenia/Controls (16 pts), PhysioNet EEGMAT (24 recs), PhysioNet EEGMMIDB (34 recs), and **Zenodo `4940267` Helsinki University Hospital ICU Continuous EEG (`16` zero-shot recordings, ~17 hrs, CC-BY-4.0)**. |
+| **4a–4b** | Data Sources & Ethics | Study dates, hospital site, IRB approval/waiver | **[AUTHOR TO COMPLETE: Institutional Ethics / IRB protocol number, hospital name, acquisition date range, Dyken diagnostic criteria]**; De-identified clinical linkage template ready at `clinical_metadata/clinical_metadata_template.csv` (`{n_unique_pats}` subjects); External public/credentialed datasets: PhysioNet Siena Epilepsy (10 pts), OpenNeuro `ds004504` AD/FTD/Controls (32 pts), RepOD Schizophrenia/Controls (16 pts), PhysioNet EEGMAT (24 recs), PhysioNet EEGMMIDB (34 recs), **Zenodo `4940267` Helsinki University Hospital ICU (`16` zero-shot EEGs, ~17 hrs, CC-BY-4.0)**, and **Temple University Hospital (TUH) EEG Corpora (`44` waveform-deduplicated zero-shot EEGs, ~12.5 hrs across TUEV `v2.0.1` GPED/PLED/SPSW, TUSZ `v2.0.6` adult/pediatric seizures, and TUSL `v2.0.1` slowing; credentialed NEDC DUA access)**. |
 | **5a–5b** | Participants | Eligibility & exclusions | 375 institutional SSPE EDFs scanned; 8 skipped for incomplete 10-20 montage (`Fz/Cz/Pz` missing), 43 filtered by differential/artifact gate; **324 recordings / {n_unique_pats} unique de-identified IDs / {n_total_bursts:,} verified bursts** retained (`35/35` human-annotated EDFs matched). |
 | **6a–6b** | Outcome Definition | Ground-truth reference standard | 35 neurologist-annotated BIDS `*_events.tsv` recordings (`12` held-out test, `23` train/val) + AI-verified corpus (`auto_labels_v4/`, `352` train/val TSVs); external public ground truth from PhysioNet/OpenNeuro/RepOD/Helsinki 3-neurologist consensus labels. **Blinded second-neurologist pack ready at `blind_rater_pack/for_neurologist/`** (`12` canonical header- & annotation-scrubbed EDFs + offline GUI + `scripts/compute_interrater_kappa.py`). |
 | **7–8** | Predictors & Preprocessing | Exact signal pipeline | Unified 19-ch 10-20 standardization, 256 Hz resampling, 50 Hz notch, 0.5–30 Hz zero-phase bandpass, spherical-spline interpolation (≤4 bad channels), **Common Average Reference (`montage_mode="average"`)**, robust IQR window scaling + 14D FiLM biophysical vector (`sspe_core/preprocessing.py`, `sspe_core/biophysics.py`). |
 | **9a–9c** | Sample Size & Splitting | Leakage prevention | Strict patient-disjoint split (`splits/autolabel_manifest_v4.json`): `352` train/val patients vs `12` held-out human SSPE patients + `2` automatically isolated shared-header siblings (`sub_c_078`, `sub_c_196`). **0 cross-split human/header overlaps verified** (`thesis_defense_cross_exam.py` Attack 1). |
 | **10–12** | Model Architecture & Training | Architecture, loss, calibration | Multi-scale 1D CNN stem (kernels 15/31/63) + 14D FiLM gating + 3-layer Pre-LN Transformer Encoder (`d_model=64, nhead=4`) + adversarial patient GRL (`alpha=0.20, lambda=0.05`) + 2 hard-negative mining rounds + post-hoc temperature scaling (`T*={t_star_val:.3f}`, `thr=0.50`) + recording-level biophysical differential gate (`sspe_core/staging.py`). |
-| **13–14** | Validation & Ablation | Cross-validation, ablations, calibration | **5-Fold Patient-Grouped CV:** Val F1 = `{cv_s.get('val_sspe_f1', {}).get('mean', 0):.3f} ± {cv_s.get('val_sspe_f1', {}).get('sd', 0):.3f}`, Held-Out SSPE PR-AUC = `{cv_s.get('sspe_pr_auc', {}).get('mean', 0):.3f} ± {cv_s.get('sspe_pr_auc', {}).get('sd', 0):.3f}`, Non-SSPE Spec = `{cv_s.get('non_sspe_mean_rec_spec', {}).get('mean', 0)*100:.2f}% ± {cv_s.get('non_sspe_mean_rec_spec', {}).get('sd', 0)*100:.2f}%`. **Differential Gate Ablation ({n_tot_61} EEGs):** Window-only `≥3` bursts binary accuracy = `{gate_ab.get('window_only_ge3_bursts_overall_acc', 0)*100:.1f}%` → With Differential Gate = **`{bin_acc:.1f}% ({n_bin_ok}/{n_tot_61})` binary SSPE vs. Non-SSPE** and **`{exact_acc:.1f}% ({n_exact_ok}/{n_tot_61})` exact 5-verdict differential accuracy**. {icu_txt} |
+| **13–14** | Validation & Ablation | Cross-validation, ablations, calibration | **5-Fold Patient-Grouped CV:** Val F1 = `{cv_s.get('val_sspe_f1', {}).get('mean', 0):.3f} ± {cv_s.get('val_sspe_f1', {}).get('sd', 0):.3f}`, Held-Out SSPE PR-AUC = `{cv_s.get('sspe_pr_auc', {}).get('mean', 0):.3f} ± {cv_s.get('sspe_pr_auc', {}).get('sd', 0):.3f}`, Non-SSPE Spec = `{cv_s.get('non_sspe_mean_rec_spec', {}).get('mean', 0)*100:.2f}% ± {cv_s.get('non_sspe_mean_rec_spec', {}).get('sd', 0)*100:.2f}%`. **Differential Gate Ablation ({n_tot_61} EEGs):** Window-only `≥3` bursts binary accuracy = `{gate_ab.get('window_only_ge3_bursts_overall_acc', 0)*100:.1f}%` → With Differential Gate = **`{bin_acc:.1f}% ({n_bin_ok}/{n_tot_61})` binary SSPE vs. Non-SSPE** and **`{exact_acc:.1f}% ({n_exact_ok}/{n_tot_61})` exact 5-verdict differential accuracy**. {icu_txt}{tuh_txt} |
 | **15–16** | Bias, Confounders & Robustness | Subgroup/hardware/montage bias | `PLAIN` vs `-AR` montage bias eliminated across all 7 biomarkers ($p = 0.15–0.96$, all $\\lvert\\delta\\rvert \\le 0.113$); 160 Hz Clever-Hans resampling invariance verified (`|diff| ≤ 0.0003`); sex bias null ($q \\ge 0.14$); FOOOF $1/f$ flattening survives high-amplitude (`≥400 µV`) & Amp+EMG partial controls ($p = 9.8 \\times 10^{{-6}}$). |
 | **17–18** | Code & Data Availability | Open reproducibility | Full modular Python package (`sspe_core/`), `{n_tests_discovered}` automated pytest test functions (expanding to 77+ parametrized test cases across 10 modules) + headless Streamlit `AppTest` (`0` exceptions), deterministic seeds, self-describing `.pth` checkpoints, and one-click Streamlit clinical dashboard (`gendash.py`). **[AUTHOR TO COMPLETE: Zenodo/GitHub repository DOI & de-identified data availability statement]**. |
 """
